@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>FinancePro Versão 5.2.2 · Gestão Financeira &amp; Investimentos</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <meta name="description" content="Sistema completo de organização financeira pessoal e carteira de investimentos no estilo Investidor 10">
+    <meta name="theme-color" content="#6c5ce7">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="FinancePro">
+
+    <link rel="stylesheet" href="style.css">
+</head>
+<body data-theme="light">
+
+    <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Abrir menu">
+        <i class="fas fa-bars"></i>
+    </button>
+
+    <aside class="sidebar" id="sidebar" role="navigation" aria-label="Navegação principal">
+        <div class="sidebar-header">
+            <div class="sidebar-logo"><i class="fas fa-chart-pie"></i></div>
+            <span class="sidebar-title">FinancePro</span>
+            <span class="sidebar-badge">v5.2.2</span>
+            <button class="sidebar-toggle" id="sidebarToggle" aria-label="Recolher menu" title="Recolher menu">
+                <i class="fas fa-chevron-left"></i>
+            </button>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebarNav">
+            <span class="nav-section">Principal</span>
+            <button class="nav-item active" data-screen="dashboard">
+                <i class="fas fa-th-large"></i> <span class="nav-label">Visão Geral</span>
+            </button>
+            <button class="nav-item" data-screen="transactions">
+                <i class="fas fa-bolt"></i> <span class="nav-label">Anotações</span>
+            </button>
+
+            <span class="nav-section">Planejamento</span>
+            <button class="nav-item" data-screen="budget">
+                <i class="fas fa-wallet"></i> <span class="nav-label">Orçamento</span>
+            </button>
+            <button class="nav-item" data-screen="goals">
+                <i class="fas fa-bullseye"></i> <span class="nav-label">Metas</span>
+            </button>
+
+            <span class="nav-section">Patrimônio</span>
+            <button class="nav-item" data-screen="investments">
+                <i class="fas fa-chart-line"></i> <span class="nav-label">Investimentos</span>
+            </button>
+            <button class="nav-item" data-screen="cards">
+                <i class="fas fa-credit-card"></i> <span class="nav-label">Cartões</span>
+            </button>
+
+            <span class="nav-section">Análise</span>
+            <button class="nav-item" data-screen="reports">
+                <i class="fas fa-file-alt"></i> <span class="nav-label">Relatórios</span>
+            </button>
+            <button class="nav-item" data-screen="settings">
+                <i class="fas fa-cog"></i> <span class="nav-label">Configurações</span>
+            </button>
+        </nav>
+
+        <div class="sidebar-footer">
+            <button class="nav-item" id="btnTogglePrivacy" onclick="App.togglePrivacy()" aria-label="Modo Privacidade">
+                <i class="fas fa-eye-slash"></i> <span class="nav-label" id="privacyLabel">Ocultar Valores</span>
+            </button>
+            <button class="nav-item" id="btnToggleTheme" aria-label="Alternar tema">
+                <i class="fas fa-moon"></i> <span class="nav-label">Tema Escuro</span>
+            </button>
+        </div>
+    </aside>
+
+    <div class="mobile-sidebar-backdrop" id="mobileSidebarBackdrop" aria-hidden="true"></div>
+
+    <main class="main-content" id="mainContent" role="main">
+
+        <!-- Lembrete discreto de Backup (15 dias) -->
+        <div id="backupReminderBanner" class="backup-reminder-banner" style="display:none;" role="region" aria-label="Lembrete de backup"></div>
+
+        <!-- ============================================================
+             1. VISÃO GERAL (DASHBOARD)
+             ============================================================ -->
+        <section class="screen active" id="screen-dashboard" aria-label="Visão Geral">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Visão Geral</h1>
+                    <p class="page-subtitle" id="dashboardDateRange">Resumo financeiro · Este mês</p>
+                </div>
+                <div class="header-actions">
+                    <div class="month-selector-widget" aria-label="Seletor rápido de mês na Visão Geral">
+                        <button type="button" class="btn btn-secondary btn-sm month-arrow-btn" id="dashMonthPrev" onclick="App.monthSelector.stepDashboardMonth(-1)" title="Mês anterior" aria-label="Mês anterior">
+                            <i class="fas fa-chevron-left"></i>
+                        </button>
+                        <span class="month-selector-label" id="dashMonthLabel">Dezembro/2026</span>
+                        <button type="button" class="btn btn-secondary btn-sm month-arrow-btn" id="dashMonthNext" onclick="App.monthSelector.stepDashboardMonth(1)" title="Próximo mês" aria-label="Próximo mês">
+                            <i class="fas fa-chevron-right"></i>
+                        </button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="dashMonthReset" onclick="App.monthSelector.resetDashboardMonth()" style="display:none;" title="Voltar para o filtro padrão">
+                            Atual
+                        </button>
+                    </div>
+                    <select class="form-select" id="dashboardFilter" style="width:auto;" aria-label="Filtrar período">
+                        <option value="month">Este mês</option>
+                        <option value="week">Esta semana</option>
+                        <option value="today">Hoje</option>
+                        <option value="year">Este ano</option>
+                        <option value="last6">Últimos 6 meses</option>
+                        <option value="custom">Personalizado</option>
+                    </select>
+                    <div id="customPeriodContainer" style="display:none; align-items:center; gap:6px;">
+                        <input type="date" class="form-input" id="dashboardCustomStart" style="width:auto;" aria-label="Data inicial">
+                        <span class="text-muted" style="font-size:var(--font-size-xs);">até</span>
+                        <input type="date" class="form-input" id="dashboardCustomEnd" style="width:auto;" aria-label="Data final">
+                        <button class="btn btn-primary btn-sm" id="applyCustomPeriod" aria-label="Aplicar período">
+                            <i class="fas fa-check"></i>
+                        </button>
+                    </div>
+                    <button class="btn btn-primary" onclick="App.transactions.openModal()">
+                        <i class="fas fa-plus"></i> Nova Anotação
+                    </button>
+                </div>
+            </div>
+
+            <!-- Barra compacta do mês selecionado na Visão Geral -->
+            <div class="month-summary-strip mb-4" id="dashMonthSummary"></div>
+
+            <div class="metrics-grid" id="dashboardMetrics"></div>
+
+            <div class="card mb-4" id="widgetAccountsBalance">
+                <div class="card-header">
+                    <span class="card-title"><i class="fas fa-building-columns" style="color:var(--accent);"></i> Saldo Livre em Contas &amp; Faturas em Aberto</span>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <span class="card-subtitle" id="accountsTotalBalance">Saldo Livre em Contas: R$ 0,00 · Faturas em Aberto: R$ 0,00</span>
+                        <button class="btn btn-secondary btn-sm" onclick="App.transactions.openTransferModal()">
+                            <i class="fas fa-right-left"></i> Transferir
+                        </button>
+                    </div>
+                </div>
+                <div class="cash-vs-cards-bar mb-3" id="cashVsCardsSummaryBar"></div>
+                <div id="accountsBalanceGrid" class="accounts-balance-grid"></div>
+            </div>
+
+            <div class="card mb-4" id="widgetUpcomingBills">
+                <div class="card-header">
+                    <span class="card-title"><i class="fas fa-bell" style="color:var(--warning);"></i> Contas a Pagar &amp; Lembretes</span>
+                    <span class="card-subtitle" id="billsCount">0 pendências</span>
+                </div>
+                <div id="upcomingBillsList"></div>
+            </div>
+
+            <div class="card mb-4 mobile-budget-overview-card" id="mobileBudgetOverviewCard">
+                <div class="card-header" style="margin-bottom:8px;">
+                    <span class="card-title"><i class="fas fa-wallet" style="color:var(--accent);"></i> Orçamento do Mês</span>
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="App.navigate('budget')">Ver detalhes</button>
+                </div>
+                <div id="mobileBudgetOverviewBody"></div>
+            </div>
+
+            <details class="card mobile-charts-details" id="mobileChartsDetails">
+                <summary class="mobile-charts-summary">
+                    <span><i class="fas fa-chart-pie" style="color:var(--accent);margin-right:6px;"></i> Ver gráficos detalhados (5)</span>
+                    <i class="fas fa-chevron-down mobile-charts-chevron"></i>
+                </summary>
+                <div class="mobile-charts-body">
+        <div class="grid-2col mb-4" id="dashboardRecentGoalsRow">
+                        <div class="card">
+                            <div class="card-header">
+                                <span class="card-title">Gastos por Categoria</span>
+                                <span class="card-subtitle" id="chartPizzaPeriod">Este mês</span>
+                            </div>
+                            <div class="chart-container chart-sm">
+                                <canvas id="chartPizza"></canvas>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <div class="card-header">
+                                <span class="card-title">Receitas vs Despesas</span>
+                                <span class="card-subtitle" id="chartBarrasPeriod">Este mês</span>
+                            </div>
+                            <div class="chart-container chart-sm">
+                                <canvas id="chartBarras"></canvas>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="card mb-4">
+                        <div class="card-header">
+                            <span class="card-title">Evolução Patrimonial</span>
+                            <span class="card-subtitle">Últimos 12 meses</span>
+                        </div>
+                        <div class="chart-container">
+                            <canvas id="chartLinha"></canvas>
+                        </div>
+                    </div>
+
+                    <div class="grid-2col">
+                        <div class="card">
+                            <div class="card-header">
+                                <span class="card-title"><i class="fas fa-credit-card" style="color:var(--accent);"></i> Uso dos Cartões</span>
+                                <span class="card-subtitle">Em aberto vs Disponível</span>
+                            </div>
+                            <div class="chart-container chart-sm">
+                                <canvas id="chartCardUsage"></canvas>
+                            </div>
+                        </div>
+                        <div class="card">
+                            <div class="card-header">
+                                <span class="card-title"><i class="fas fa-chart-column" style="color:var(--success);"></i> Gastos Mensais</span>
+                                <span class="card-subtitle" id="chartMonthlyPeriod">Últimos 6 meses</span>
+                            </div>
+                            <div class="chart-container chart-sm">
+                                <canvas id="chartMonthlySpending"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </details>
+
+            <div class="grid-2col mb-4">
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title">Últimas Anotações</span>
+                        <button class="btn btn-ghost btn-sm" onclick="App.navigate('transactions')">Ver todas</button>
+                    </div>
+                    <div id="widgetRecentTransactions"></div>
+                </div>
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title">Objetivos Financeiros</span>
+                        <button class="btn btn-ghost btn-sm" onclick="App.navigate('goals')">Ver metas</button>
+                    </div>
+                    <div id="widgetGoals"></div>
+                </div>
+            </div>
+
+            <div class="card" id="widgetPortfolio"></div>
+        </section>
+
+        <!-- ============================================================
+             2. ANOTAÇÕES (PREENCHIMENTO RÁPIDO)
+             ============================================================ -->
+        <section class="screen" id="screen-transactions" aria-label="Anotações Financeiras">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Anotações</h1>
+                    <p class="page-subtitle" id="transactionCount">0 anotações registradas</p>
+                </div>
+                <div class="header-actions">
+                    <div class="month-selector-widget" aria-label="Seletor rápido de mês em Anotações">
+                        <button type="button" class="btn btn-secondary btn-sm month-arrow-btn" onclick="App.monthSelector.stepTxMonth(-1)" title="Mês anterior" aria-label="Mês anterior">
+                            <i class="fas fa-chevron-left"></i>
+                        </button>
+                        <span class="month-selector-label" id="txMonthLabel">Dezembro/2026</span>
+                        <button type="button" class="btn btn-secondary btn-sm month-arrow-btn" onclick="App.monthSelector.stepTxMonth(1)" title="Próximo mês" aria-label="Próximo mês">
+                            <i class="fas fa-chevron-right"></i>
+                        </button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="txMonthShowAllBtn" onclick="App.monthSelector.toggleTxAllMonths()" title="Alternar entre mês selecionado e todas as datas">
+                            Todas
+                        </button>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" id="btnSearchToggle">
+                        <i class="fas fa-search"></i> Filtrar
+                    </button>
+                    <button class="btn btn-primary" onclick="App.transactions.openModal()">
+                        <i class="fas fa-sliders"></i> Detalhado
+                    </button>
+                </div>
+            </div>
+
+            <!-- Barra compacta do mês selecionado em Anotações -->
+            <div class="month-summary-strip mb-4" id="txMonthSummary"></div>
+
+            <div class="card quick-entry-card mb-4">
+                <div class="quick-entry-header">
+                    <div class="segmented-toggle" id="quickTypeToggle" role="group" aria-label="Tipo de anotação">
+                        <button type="button" class="seg-btn seg-danger active" data-type="saida" onclick="App.transactions.setQuickType('saida')">
+                            <i class="fas fa-arrow-up"></i> Gasto
+                        </button>
+                        <button type="button" class="seg-btn seg-success" data-type="entrada" onclick="App.transactions.setQuickType('entrada')">
+                            <i class="fas fa-arrow-down"></i> Receita
+                        </button>
+                        <button type="button" class="seg-btn seg-info" data-type="transferencia" onclick="App.transactions.setQuickType('transferencia')">
+                            <i class="fas fa-right-left"></i> Transferência
+                        </button>
+                    </div>
+                    <span class="quick-entry-hint"><i class="fas fa-bolt"></i> Preenchimento rápido · aperte <b>Enter</b> para salvar</span>
+                </div>
+
+                <form id="quickTxForm" class="quick-entry-grid" onsubmit="App.transactions.saveQuick(event)">
+                    <div class="quick-field">
+                        <label class="quick-label" for="quickValor">Valor (R$)</label>
+                        <input type="number" step="0.01" min="0.01" class="form-input quick-input-money" id="quickValor" placeholder="0,00" required>
+                    </div>
+                    <div class="quick-field quick-field-desc">
+                        <label class="quick-label" for="quickDescricao">Descrição</label>
+                        <input type="text" class="form-input" id="quickDescricao" placeholder="Ex: Mercado, Uber, Salário..." autocomplete="off">
+                    </div>
+                    <div class="quick-field" id="quickCategoriaField">
+                        <label class="quick-label" for="quickCategoria">Categoria</label>
+                        <select class="form-select" id="quickCategoria"></select>
+                    </div>
+                    <div class="quick-field">
+                        <label class="quick-label" id="quickContaLabel" for="quickConta">Conta / Cartão</label>
+                        <select class="form-select" id="quickConta"></select>
+                    </div>
+                    <div class="quick-field" id="quickContaDestinoField" style="display:none;">
+                        <label class="quick-label" for="quickContaDestino">Conta de Destino</label>
+                        <select class="form-select" id="quickContaDestino"></select>
+                    </div>
+                    <div class="quick-field">
+                        <label class="quick-label" for="quickData">Data</label>
+                        <input type="date" class="form-input" id="quickData">
+                    </div>
+                    <div class="quick-field quick-field-submit">
+                        <button type="submit" class="btn btn-primary w-full" style="height:42px;">
+                            <i class="fas fa-check"></i> Anotar
+                        </button>
+                    </div>
+                </form>
+
+                <div class="quick-chips-bar" id="quickChipsBar">
+                    <span class="form-hint" id="quickChipsLabel" style="margin:0;font-weight:700;">Atalhos:</span>
+                    <div class="quick-chips" id="quickCategoryChips"></div>
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="App.transactions.openModalFromQuick()">
+                        <i class="fas fa-credit-card"></i> Parcelar / Recorrente
+                    </button>
+                </div>
+            </div>
+
+            <div class="card mb-4" id="transactionFilters" style="display:none;">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label">Buscar</label>
+                        <input type="text" class="form-input" id="filterSearch" placeholder="Descrição, categoria..." oninput="App.transactions.refresh()">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Tipo</label>
+                        <select class="form-select" id="filterType" onchange="App.transactions.refresh()">
+                            <option value="all">Todos</option>
+                            <option value="entrada">Receitas</option>
+                            <option value="saida">Gastos</option>
+                            <option value="transferencia">Transferências</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Categoria</label>
+                        <select class="form-select" id="filterCategory" onchange="App.transactions.refresh()">
+                            <option value="all">Todas</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Data inicial</label>
+                        <input type="date" class="form-input" id="filterDateStart" onchange="App.transactions.refresh()">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Data final</label>
+                        <input type="date" class="form-input" id="filterDateEnd" onchange="App.transactions.refresh()">
+                    </div>
+                </div>
+                <button class="btn btn-ghost btn-sm" onclick="App.transactions.clearFilters()">Limpar filtros</button>
+            </div>
+
+            <div class="card">
+                <div class="table-container">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th data-sort="data">Data <i class="fas fa-sort"></i></th>
+                                <th data-sort="descricao">Descrição</th>
+                                <th data-sort="categoria">Categoria</th>
+                                <th data-sort="conta">Conta / Cartão</th>
+                                <th data-sort="valor" class="text-right">Valor</th>
+                                <th>Ações</th>
+                            </tr>
+                        </thead>
+                        <tbody id="transactionsTableBody"></tbody>
+                    </table>
+                </div>
+                <div id="transactionsMobileList" class="mobile-card-list"></div>
+            </div>
+        </section>
+
+        <!-- ============================================================
+             3. ORÇAMENTO MENSAL
+             ============================================================ -->
+        <section class="screen" id="screen-budget" aria-label="Orçamento Mensal">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Orçamento Mensal</h1>
+                    <p class="page-subtitle">Acompanhe seus limites de gastos por categoria</p>
+                </div>
+                <button class="btn btn-primary" onclick="App.budget.openModal()">
+                    <i class="fas fa-plus"></i> Definir Limite
+                </button>
+            </div>
+            <div class="metrics-grid" id="budgetSummary"></div>
+            <div class="card">
+                <div class="card-header"><span class="card-title">Limites por Categoria</span></div>
+                <div id="budgetList"></div>
+            </div>
+        </section>
+
+        <!-- ============================================================
+             4. INVESTIMENTOS (ESTILO INVESTIDOR 10)
+             ============================================================ -->
+        <section class="screen" id="screen-investments" aria-label="Meus Investimentos">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Meus Investimentos</h1>
+                    <p class="page-subtitle" id="portfolioCount">Carteira inteligente · atualização automática ativa</p>
+                </div>
+                <div class="header-actions">
+                    <button class="btn btn-secondary btn-sm" onclick="MarketService.refreshAllPrices()">
+                        <i class="fas fa-sync"></i> Atualizar Cotações
+                    </button>
+                    <button class="btn btn-secondary btn-sm" onclick="App.portfolio.openDividendModal()">
+                        <i class="fas fa-hand-holding-dollar"></i> Provento
+                    </button>
+                    <button class="btn btn-primary" onclick="App.portfolio.openOperationModal()">
+                        <i class="fas fa-plus"></i> Novo Investimento
+                    </button>
+                </div>
+            </div>
+
+            <div class="metrics-grid inv-metrics-grid" id="portfolioMetrics"></div>
+
+            <div class="card mb-4" id="portfolioClassSummaryCard">
+                <div class="card-header" style="margin-bottom:12px;">
+                    <span class="card-title"><i class="fas fa-layer-group" style="color:var(--accent);"></i> Distribuição da Carteira</span>
+                    <span class="card-subtitle" id="portfolioLastSync">Cotações via Brapi · Renda Fixa via Banco Central</span>
+                </div>
+                <div id="portfolioClassBar" class="class-allocation-bar"></div>
+                <div id="portfolioClassCards" class="class-summary-grid"></div>
+            </div>
+
+            <div class="tabs-container" role="tablist" aria-label="Abas de investimentos">
+                <button class="portfolio-tab-btn active" data-tab="carteira"><i class="fas fa-briefcase"></i> Minha Carteira</button>
+                <button class="portfolio-tab-btn" data-tab="aporte"><i class="fas fa-scale-balanced"></i> Aporte Inteligente</button>
+                <button class="portfolio-tab-btn" data-tab="proventos"><i class="fas fa-money-bill-wave"></i> Proventos &amp; Meta</button>
+                <button class="portfolio-tab-btn" data-tab="historico"><i class="fas fa-chart-line"></i> Evolução</button>
+                <button class="portfolio-tab-btn" data-tab="operacoes"><i class="fas fa-exchange-alt"></i> Lançamentos</button>
+            </div>
+
+            <!-- ABA 1: MINHA CARTEIRA -->
+            <div class="portfolio-tab-content" data-tab="carteira">
+                <div class="card">
+                    <div class="card-header" style="flex-wrap:wrap;gap:12px;">
+                        <div class="class-filter-pills" id="portfolioClassFilters"></div>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <input type="text" class="form-input" id="portfolioSearch" placeholder="Buscar ativo..." style="width:165px;padding:6px 10px;font-size:var(--font-size-xs);" oninput="App.portfolio._searchTerm=this.value;App.portfolio.renderPortfolio();">
+                            <select class="form-select" id="portfolioSort" style="width:auto;padding:6px 10px;font-size:var(--font-size-xs);" onchange="const [f,d]=this.value.split(':');App.portfolio._sortField=f;App.portfolio._sortDirection=d;App.portfolio.renderPortfolio();">
+                                <option value="marketValue:desc">Maior saldo</option>
+                                <option value="profit:desc">Maior lucro (R$)</option>
+                                <option value="profitPercent:desc">Maior rentabilidade (%)</option>
+                                <option value="profit:asc">Menor lucro</option>
+                                <option value="ticker:asc">Nome (A-Z)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Ativo</th>
+                                    <th>Qtd. / Prazo</th>
+                                    <th>Preço Médio</th>
+                                    <th>Cotação Atual</th>
+                                    <th>Valor Aplicado</th>
+                                    <th>Saldo Atual</th>
+                                    <th>Resultado</th>
+                                    <th class="text-right">Ações</th>
+                                </tr>
+                            </thead>
+                            <tbody id="portfolioTableBody"></tbody>
+                        </table>
+                    </div>
+                    <div id="portfolioMobileList" class="mobile-card-list"></div>
+                </div>
+            </div>
+
+            <!-- ABA 2: APORTE INTELIGENTE (REBALANCEAMENTO POR NOTA 0-10) -->
+            <div class="portfolio-tab-content" data-tab="aporte" style="display:none;">
+                <div class="card mb-4">
+                    <div class="card-header" style="flex-wrap:wrap;gap:12px;">
+                        <div>
+                            <span class="card-title"><i class="fas fa-scale-balanced" style="color:var(--accent);"></i> Aporte Inteligente por Nota de Qualidade (0 a 10)</span>
+                            <p class="card-subtitle">Defina uma nota para cada ativo. O sistema calcula o % ideal e sugere onde aportar para equilibrar a carteira.</p>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <label class="form-label" style="margin:0;">Novo Aporte (R$):</label>
+                            <input type="number" step="50" min="0" class="form-input" id="smartContributionAmount" value="1500" style="width:140px;font-family:var(--font-mono);font-weight:700;" oninput="App.portfolio.renderSmartContribution()">
+                            <button class="btn btn-success btn-sm" onclick="App.portfolio.applySmartContribution()">
+                                <i class="fas fa-check-double"></i> Aplicar Aporte na Carteira
+                            </button>
+                        </div>
+                    </div>
+                    <div id="smartContributionSummary" class="mb-3"></div>
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Ativo</th>
+                                    <th>Nota (0-10)</th>
+                                    <th>% Ideal</th>
+                                    <th>% Atual</th>
+                                    <th>Atual vs. Ideal</th>
+                                    <th>Diferença</th>
+                                    <th class="text-right">Sugestão de Aporte</th>
+                                </tr>
+                            </thead>
+                            <tbody id="smartContributionBody"></tbody>
+                        </table>
+                    </div>
+                    <div id="smartContributionMobileList" class="mobile-card-list"></div>
+                </div>
+            </div>
+
+            <!-- ABA 3: PROVENTOS & META DE RENDA PASSIVA -->
+            <div class="portfolio-tab-content" data-tab="proventos" style="display:none;">
+                <div class="grid-2col mb-4">
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title"><i class="fas fa-seedling" style="color:var(--success);"></i> Meta de Renda Passiva Mensal</span>
+                            <button class="btn btn-primary btn-sm" onclick="App.portfolio.openDividendModal()">
+                                <i class="fas fa-plus"></i> Anotar Provento
+                            </button>
+                        </div>
+                        <div id="passiveIncomeGoalBox"></div>
+                    </div>
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">Proventos Recebidos por Mês</span>
+                            <span class="card-subtitle">Últimos 6 meses</span>
+                        </div>
+                        <div class="chart-container chart-sm">
+                            <canvas id="chartDividendsMonthly"></canvas>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title">Histórico de Proventos</span>
+                        <span class="card-subtitle">Total acumulado: <strong id="dividendsTotal" class="amount-positive secret-money">R$ 0,00</strong></span>
+                    </div>
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Data</th>
+                                    <th>Ativo</th>
+                                    <th>Tipo / Observação</th>
+                                    <th class="text-right">Valor Recebido</th>
+                                    <th>Ações</th>
+                                </tr>
+                            </thead>
+                            <tbody id="dividendsTableBody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ABA 6: EVOLUÇÃO -->
+            <div class="portfolio-tab-content" data-tab="historico" style="display:none;">
+                <div class="grid-2col mb-4">
+                    <div class="card">
+                        <div class="card-header"><span class="card-title">Evolução do Patrimônio Investido</span></div>
+                        <div class="chart-container chart-sm"><canvas id="chartHistory"></canvas></div>
+                    </div>
+                    <div class="card">
+                        <div class="card-header"><span class="card-title">Rentabilidade por Período</span></div>
+                        <div class="grid-2col">
+                            <div>
+                                <h4 style="font-size:var(--font-size-xs);color:var(--text-muted);text-transform:uppercase;margin-bottom:8px;">Mês a Mês</h4>
+                                <div id="monthlyReturns" style="max-height:190px;overflow-y:auto;"></div>
+                            </div>
+                            <div>
+                                <h4 style="font-size:var(--font-size-xs);color:var(--text-muted);text-transform:uppercase;margin-bottom:8px;">Ano a Ano</h4>
+                                <div id="annualReturns" style="max-height:190px;overflow-y:auto;"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-header"><span class="card-title">Registros Diários</span></div>
+                    <div id="snapshotList" style="max-height:190px;overflow-y:auto;"></div>
+                </div>
+            </div>
+
+            <!-- ABA 7: LANÇAMENTOS -->
+            <div class="portfolio-tab-content" data-tab="operacoes" style="display:none;">
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title">Histórico de Lançamentos</span>
+                        <span class="card-subtitle" id="operationsCount">0 lançamentos</span>
+                    </div>
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Data</th>
+                                    <th>Ativo</th>
+                                    <th>Classe</th>
+                                    <th>Movimento</th>
+                                    <th>Qtd.</th>
+                                    <th>Preço</th>
+                                    <th>Total</th>
+                                    <th>Ações</th>
+                                </tr>
+                            </thead>
+                            <tbody id="operationsTableBody"></tbody>
+                        </table>
+                    </div>
+                    <div id="operationsMobileList" class="mobile-card-list"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================
+             5. METAS FINANCEIRAS
+             ============================================================ -->
+        <section class="screen" id="screen-goals" aria-label="Metas Financeiras">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Metas Financeiras</h1>
+                    <p class="page-subtitle">Defina e acompanhe seus objetivos</p>
+                </div>
+                <button class="btn btn-primary" onclick="App.goals.openModal()">
+                    <i class="fas fa-plus"></i> Nova Meta
+                </button>
+            </div>
+            <div class="grid-3col" id="goalsGrid"></div>
+        </section>
+
+        <!-- ============================================================
+             6. CARTÕES DE CRÉDITO
+             ============================================================ -->
+        <section class="screen" id="screen-cards" aria-label="Cartões de Crédito">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Cartões</h1>
+                    <p class="page-subtitle" id="cardsSubtitle">Gerencie limites, fechamento, vencimento e faturas</p>
+                </div>
+                <button class="btn btn-primary" onclick="App.cards.openModal()">
+                    <i class="fas fa-plus"></i> Novo Cartão
+                </button>
+            </div>
+            <div class="grid-3col mb-4" id="cardsGrid"></div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title"><i class="fas fa-chart-line" style="color:var(--accent);"></i> Evolução dos Gastos por Cartão</span>
+                    <span class="card-subtitle">Últimos 12 meses (por mês de fatura)</span>
+                </div>
+                <div class="chart-container">
+                    <canvas id="chartCardEvolution"></canvas>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================================================
+             7. RELATÓRIOS
+             ============================================================ -->
+        <section class="screen" id="screen-reports" aria-label="Relatórios">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Relatórios</h1>
+                    <p class="page-subtitle">Exporte seus dados financeiros e gere resumos</p>
+                </div>
+            </div>
+            <div class="grid-3col">
+                <div class="card text-center">
+                    <i class="fas fa-file-csv" style="font-size:42px;color:var(--success);"></i>
+                    <h3 class="mt-3">Exportar Planilha (CSV)</h3>
+                    <p class="text-muted text-sm mt-2">Compatível com Excel e Google Sheets</p>
+                    <button class="btn btn-primary mt-3" onclick="App.reports.exportCSV()">Exportar CSV</button>
+                </div>
+                <div class="card text-center">
+                    <i class="fas fa-file-code" style="font-size:42px;color:var(--accent);"></i>
+                    <h3 class="mt-3">Exportar Backup (JSON)</h3>
+                    <p class="text-muted text-sm mt-2">Cópia completa de todos os dados</p>
+                    <button class="btn btn-primary mt-3" onclick="App.reports.exportJSON()">Exportar JSON</button>
+                </div>
+                <div class="card text-center">
+                    <i class="fas fa-file-alt" style="font-size:42px;color:var(--danger);"></i>
+                    <h3 class="mt-3">Resumo Mensal</h3>
+                    <p class="text-muted text-sm mt-2">Relatório consolidado do mês em texto</p>
+                    <button class="btn btn-primary mt-3" onclick="App.reports.generateMonthlyReport()">Gerar Resumo</button>
+                </div>
+            </div>
+            <div class="card mt-4" id="reportOutput" style="display:none;">
+                <div class="card-header"><span class="card-title">Relatório Gerado</span></div>
+                <pre id="reportContent" style="white-space:pre-wrap;font-size:0.82rem;max-height:420px;overflow-y:auto;font-family:var(--font-mono);background:var(--bg-input);padding:16px;border-radius:var(--radius-sm);"></pre>
+            </div>
+        </section>
+
+        <!-- ============================================================
+             8. CONFIGURAÇÕES
+             ============================================================ -->
+        <section class="screen" id="screen-settings" aria-label="Configurações">
+            <div class="content-header">
+                <div>
+                    <h1 class="page-title">Configurações</h1>
+                    <p class="page-subtitle">Preferências, categorias, contas, backup e atualização de investimentos</p>
+                </div>
+            </div>
+            <div class="grid-2col mb-4">
+                <div class="card">
+                    <div class="card-header"><span class="card-title">Aparência &amp; Privacidade</span></div>
+                    <button class="btn btn-secondary w-full mb-2" id="btnToggleThemeSettings" onclick="App.toggleTheme()">
+                        <i class="fas fa-moon"></i> Alternar Tema
+                    </button>
+                    <button class="btn btn-secondary w-full" onclick="App.togglePrivacy()">
+                        <i class="fas fa-eye-slash"></i> Alternar Modo Privacidade
+                    </button>
+                </div>
+
+                <div class="card">
+                    <div class="card-header"><span class="card-title">Backup e Restauração</span></div>
+                    <button class="btn btn-primary w-full mb-2" onclick="App.settings.backup()">
+                        <i class="fas fa-download"></i> Baixar Backup Completo
+                    </button>
+                    <button class="btn btn-secondary w-full" onclick="document.getElementById('restoreFileInput').click()">
+                        <i class="fas fa-upload"></i> Restaurar Backup (JSON)
+                    </button>
+                    <small class="form-hint mt-2" id="lastBackupInfo">Nenhum backup realizado ainda.</small>
+                    <input type="file" id="restoreFileInput" accept=".json" style="display:none;" onchange="App.settings.restore(event)">
+                </div>
+
+                <div class="card">
+                    <div class="card-header"><span class="card-title">Dados do Sistema</span></div>
+                    <button class="btn btn-secondary w-full mb-2" onclick="App.settings.exportAll()">
+                        <i class="fas fa-file-export"></i> Exportar Todos os Dados
+                    </button>
+                    <button class="btn btn-danger w-full" onclick="App.settings.confirmReset()">
+                        <i class="fas fa-trash-alt"></i> Apagar Todos os Dados
+                    </button>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title"><i class="fas fa-chart-line" style="color:var(--accent);"></i> Investimentos · Cotações &amp; Dados</span>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Fonte de Cotações</label>
+                        <select class="form-select" id="marketProvider">
+                            <option value="brapi">Brapi (B3 - Ações, FIIs e ETFs)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Token / Chave API Brapi (opcional)</label>
+                        <input type="text" class="form-input" id="marketApiKey" placeholder="Token gratuito da Brapi (opcional)">
+                        <small class="form-hint">Renda Fixa (CDI, Selic e IPCA) consulta o Banco Central automaticamente.</small>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label class="form-label"><input type="checkbox" id="marketAutoUpdate" checked> Atualizar automaticamente</label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Intervalo (min)</label>
+                            <input type="number" class="form-input" id="marketUpdateInterval" value="15" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Cache (min)</label>
+                            <input type="number" class="form-input" id="marketCacheTTL" value="5" min="1">
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+                        <button class="btn btn-primary btn-sm" onclick="App.settings.saveMarketSettings()">Salvar</button>
+                        <button class="btn btn-secondary btn-sm" onclick="MarketService.refreshAllPrices()"><i class="fas fa-sync"></i> Atualizar Agora</button>
+                        <button class="btn btn-ghost btn-sm" onclick="App.settings.clearMarketCache()"><i class="fas fa-trash"></i> Limpar Cache</button>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid var(--border-color);margin:14px 0;">
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label class="form-label">Importar e Exportar Carteira de Investimentos</label>
+                        <p class="form-hint" style="margin-top:0;margin-bottom:10px;">Importe lançamentos (CSV/JSON) ou exporte os dados da sua carteira.</p>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-primary btn-sm" onclick="App.portfolio.importCSV()"><i class="fas fa-file-import"></i> Importar</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="App.portfolio.exportOperationsCSV()"><i class="fas fa-file-export"></i> CSV</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="App.portfolio.exportPortfolioJSON()"><i class="fas fa-file-code"></i> JSON</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Gerenciador de Categorias e Contas -->
+            <div class="card" id="managerCategoriesAccounts">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title"><i class="fas fa-tags" style="color:var(--accent);"></i> Gerenciador de Categorias e Contas</span>
+                        <p class="card-subtitle">Adicione ou remova categorias de gastos/receitas e contas bancárias. As mudanças atualizam os seletores na hora.</p>
+                    </div>
+                </div>
+
+                <div class="grid-2col">
+                    <!-- Coluna Contas -->
+                    <div class="manager-box">
+                        <h4 class="manager-box-title"><i class="fas fa-building-columns"></i> Contas</h4>
+                        <form class="manager-add-row" onsubmit="App.settings.addAccount(event)">
+                            <input type="text" class="form-input" id="newAccountName" placeholder="Ex: Nubank Conta, Itaú, Carteira..." required>
+                            <button type="submit" class="btn btn-primary btn-sm"><i class="fas fa-plus"></i> Adicionar</button>
+                        </form>
+                        <div class="manager-chip-list" id="settingsAccountsList"></div>
+                    </div>
+
+                    <!-- Coluna Categorias -->
+                    <div class="manager-box">
+                        <h4 class="manager-box-title"><i class="fas fa-list-ul"></i> Categorias</h4>
+                        <div class="segmented-toggle mb-3" id="settingsCatTypeToggle">
+                            <button type="button" class="seg-btn seg-danger active" data-cat-type="saida" onclick="App.settings.setCategoryTab('saida')">Gastos</button>
+                            <button type="button" class="seg-btn seg-success" data-cat-type="entrada" onclick="App.settings.setCategoryTab('entrada')">Receitas</button>
+                        </div>
+                        <form class="manager-add-row" onsubmit="App.settings.addCategory(event)">
+                            <input type="text" class="form-input" id="newCategoryName" placeholder="Nova categoria..." required>
+                            <button type="submit" class="btn btn-primary btn-sm"><i class="fas fa-plus"></i> Adicionar</button>
+                        </form>
+                        <div class="manager-chip-list" id="settingsCategoriesList"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Navegação rápida inferior">
+        <button type="button" class="bottom-nav-btn active" data-bnav="dashboard" onclick="App.navigate('dashboard')">
+            <i class="fas fa-home"></i>
+            <span>Início</span>
+        </button>
+        <button type="button" class="bottom-nav-btn" data-bnav="cards" onclick="App.navigate('cards')">
+            <i class="fas fa-credit-card"></i>
+            <span>Cartões</span>
+        </button>
+        <div class="bottom-nav-fab-wrap">
+            <button type="button" class="bottom-nav-fab" id="mobileFabNewTx" onclick="App.transactions.openModal()" aria-label="Nova Anotação" title="Nova Anotação">
+                <i class="fas fa-plus"></i>
+            </button>
+        </div>
+        <button type="button" class="bottom-nav-btn" data-bnav="investments" onclick="App.navigate('investments')">
+            <i class="fas fa-chart-line"></i>
+            <span>Investim.</span>
+        </button>
+        <button type="button" class="bottom-nav-btn" data-bnav="more" onclick="App.openMobileSidebar()">
+            <i class="fas fa-ellipsis-h"></i>
+            <span>Mais</span>
+        </button>
+    </nav>
+
+    <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+    <div id="modalContainer"></div>
+
+    <script src="app.js"></script>
+</body>
+</html>
