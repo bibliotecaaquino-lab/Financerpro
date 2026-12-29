@@ -1,5 +1,5 @@
 /* ============================================================
-   FINANCEPRO Versão 5.2.2 - ESTILOS COMPLETOS (CLARO / ESCURO / PRIVACIDADE)
+   FINANCEPRO Versão 5.3 - ESTILOS COMPLETOS (CLARO / ESCURO / PRIVACIDADE)
    ============================================================ */
 :root {
     --bg-primary: #f5f6f8;
@@ -98,15 +98,28 @@
     --shadow-xl: 0 16px 48px rgba(0, 0, 0, 0.65);
 }
 
-/* Modo Privacidade: mascara valores monetários preservando percentuais e notas */
-body.privacy-mode .secret-money {
-    filter: blur(7px);
+/* Modo Privacidade v5.3: exibe ***,** e oculta cores verde/vermelha */
+body.privacy-mode .secret-money,
+body.privacy-mode .amount-positive,
+body.privacy-mode .amount-negative,
+body.privacy-mode .metric-change.positive,
+body.privacy-mode .metric-change.negative,
+body.privacy-mode .text-success,
+body.privacy-mode .text-danger {
+    color: var(--text-secondary) !important;
+    filter: none !important;
     user-select: none;
-    transition: filter var(--transition-fast);
 }
 
-body.privacy-mode .secret-money:hover {
-    filter: blur(3px);
+body.privacy-mode .metric-icon.green,
+body.privacy-mode .metric-icon.red {
+    background: var(--bg-input) !important;
+    color: var(--text-secondary) !important;
+}
+
+body.privacy-mode .cash-vs-card-box.free-cash,
+body.privacy-mode .cash-vs-card-box.open-invoices {
+    border-left-color: var(--border-color) !important;
 }
 
 *, *::before, *::after {
@@ -977,6 +990,10 @@ tbody tr:last-child td {
 
 /* ---------- MODALS ---------- */
 body.modal-open {
+    position: fixed;
+    left: 0;
+    right: 0;
+    width: 100%;
     overflow: hidden;
     overscroll-behavior: none;
 }
@@ -1233,6 +1250,145 @@ body.modal-open {
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
+}
+
+.modal-cat-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.auto-cat-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--purple-bg);
+    color: var(--accent);
+    font-size: 0.68rem;
+    font-weight: 700;
+    vertical-align: middle;
+}
+
+/* ---------- COMPARADOR DE BENCHMARKS (EVOLUÇÃO) ---------- */
+.benchmark-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.benchmark-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+
+.benchmark-period-pills,
+.benchmark-series-toggles {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.bench-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: all var(--transition-fast);
+    font-family: var(--font-sans);
+}
+
+.bench-toggle.active {
+    opacity: 1;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border-color: var(--accent);
+    box-shadow: var(--shadow-sm);
+}
+
+.bench-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.benchmark-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.bench-kpi-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-light);
+}
+
+.bench-kpi-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+
+.bench-kpi-value {
+    font-size: var(--font-size-base);
+    font-weight: 700;
+    font-family: var(--font-mono);
+}
+
+.bench-kpi-sub {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.chart-container.chart-bench {
+    height: 300px;
+}
+
+.sidebar-logo {
+    overflow: hidden;
+    padding: 0;
+}
+
+.sidebar-logo-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: inherit;
+    display: block;
+}
+
+@media (max-width: 768px) {
+    .benchmark-summary-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .chart-container.chart-bench {
+        height: 245px;
+    }
 }
 
 .segmented-toggle {
@@ -1574,38 +1730,6 @@ body.modal-open {
     font-weight: 500;
 }
 
-/* Rebalanceamento & Indicadores */
-.alloc-compare-bar {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 120px;
-}
-
-.alloc-mini-track {
-    height: 6px;
-    background: var(--bg-input);
-    border-radius: 999px;
-    overflow: hidden;
-}
-
-.alloc-mini-fill {
-    height: 100%;
-    border-radius: 999px;
-}
-
-.score-input {
-    width: 66px;
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    border: 1.5px solid var(--border-color);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-family: var(--font-mono);
-    font-weight: 700;
-    text-align: center;
-}
-
 /* Lembretes e Cartões */
 #widgetUpcomingBills .bill-item {
     display: flex;
@@ -1899,7 +2023,7 @@ body.modal-open {
 }
 
 /* ============================================================
-   FINANCEPRO Versão 5.2.2 - MOBILE-FIRST UX (<= 768px)
+   FINANCEPRO Versão 5.3 - MOBILE-FIRST UX (<= 768px)
    ============================================================ */
 .mobile-bottom-nav {
     display: none;
@@ -2059,8 +2183,7 @@ body.modal-open {
     textarea,
     .form-input,
     .form-select,
-    .form-textarea,
-    .score-input {
+    .form-textarea {
         font-size: 16px !important;
     }
 
@@ -2104,7 +2227,6 @@ body.modal-open {
     /* Substituir tabelas largas por cards no celular */
     #screen-transactions .table-container,
     #portfolioTableBody,
-    #smartContributionBody,
     #operationsTableBody {
         display: none;
     }
@@ -2122,11 +2244,26 @@ body.modal-open {
     /* Modais em formato Bottom Sheet acima da Bottom Nav com rolagem garantida */
     .modal-overlay {
         z-index: 260;
+        top: var(--app-vt, 0px);
+        height: var(--app-vh, 100dvh);
+        bottom: auto;
         align-items: flex-end;
         justify-content: center;
         padding: 0;
         overflow: hidden;
         overscroll-behavior: contain;
+    }
+
+    .toast-container {
+        top: calc(12px + env(safe-area-inset-top));
+        left: 12px;
+        right: 12px;
+    }
+
+    .toast {
+        min-width: 0;
+        max-width: 100%;
+        width: 100%;
     }
 
     .modal,

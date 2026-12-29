@@ -1,9 +1,9 @@
 /* ============================================================
-   FINANCEPRO Versão 5.2.2 - LÓGICA COMPLETA EM ARQUIVO ÚNICO
+   FINANCEPRO Versão 5.5 - LÓGICA COMPLETA EM ARQUIVO ÚNICO
    ============================================================ */
 const CONFIG = {
     APP_NAME: 'FinancePro',
-    VERSION: '5.2.2',
+    VERSION: '5.5',
     STORAGE_KEY: 'financepro_data',
     DEMO_DATA: false,
     SCHEMA_VERSION: 5,
@@ -53,6 +53,7 @@ function migrateState(rawData) {
     if (!data.customFundamentals || typeof data.customFundamentals !== 'object') data.customFundamentals = {};
     if (!data.marketCache || typeof data.marketCache !== 'object') data.marketCache = {};
     if (!data.indexerCache || typeof data.indexerCache !== 'object') data.indexerCache = {};
+    if (!data.benchmarkCache || typeof data.benchmarkCache !== 'object') data.benchmarkCache = {};
 
     data.marketSettings = {
         provider: CONFIG.MARKET.DEFAULT_PROVIDER,
@@ -63,6 +64,13 @@ function migrateState(rawData) {
         ...(data.marketSettings && typeof data.marketSettings === 'object' ? data.marketSettings : {})
     };
     data.marketSettings.provider = 'brapi';
+
+    data.quickEntrySettings = {
+        defaultExpenseAccount: '',
+        defaultIncomeAccount: '',
+        autoSuggestCategory: true,
+        ...(data.quickEntrySettings && typeof data.quickEntrySettings === 'object' ? data.quickEntrySettings : {})
+    };
 
     // Migração segura de categorias para dentro de App.state
     const baseCats = getDefaultCategoriesClone();
@@ -89,6 +97,81 @@ function migrateState(rawData) {
         }
     });
     data.accounts = Array.from(accSet);
+
+    // Reconciliação idempotente de proventos entre operations (DIVIDEND) e dividends
+    const normTicker = (t) => String(t || '').trim().toUpperCase();
+    const normVal = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+    const inferredAssetType = {};
+    data.operations.forEach(op => {
+        const tk = normTicker(op.ticker);
+        if (tk && op.assetType && !inferredAssetType[tk]) {
+            inferredAssetType[tk] = op.assetType;
+        }
+    });
+
+    const divById = new Map();
+    data.dividends.forEach(d => {
+        if (!d.id) d.id = generateId();
+        d.ticker = normTicker(d.ticker);
+        d.value = normVal(d.value);
+        divById.set(d.id, d);
+    });
+
+    const usedDivIds = new Set();
+    data.operations.forEach(op => {
+        if (op.operationType === 'DIVIDEND' && op.dividendId && divById.has(op.dividendId)) {
+            usedDivIds.add(op.dividendId);
+        }
+    });
+
+    data.operations.forEach(op => {
+        if (op.operationType !== 'DIVIDEND') return;
+        const tk = normTicker(op.ticker);
+        const dt = String(op.date || '').trim();
+        const val = normVal(op.value !== undefined && op.value !== null ? op.value : ((parseFloat(op.quantity) || 0) * (parseFloat(op.unitPrice) || 0)));
+        op.ticker = tk;
+        op.value = val;
+        if (op.dividendId && divById.has(op.dividendId)) {
+            usedDivIds.add(op.dividendId);
+            return;
+        }
+        let matched = data.dividends.find(d => !usedDivIds.has(d.id) && normTicker(d.ticker) === tk && String(d.date || '').trim() === dt && normVal(d.value) === val);
+        if (!matched) {
+            const newDivId = op.dividendId || generateId();
+            matched = {
+                id: newDivId,
+                ticker: tk,
+                date: dt,
+                value: val,
+                type: op.notes || 'Dividendo'
+            };
+            data.dividends.push(matched);
+            divById.set(matched.id, matched);
+        }
+        op.dividendId = matched.id;
+        usedDivIds.add(matched.id);
+    });
+
+    data.dividends.forEach(d => {
+        const hasMirror = data.operations.some(o => o.operationType === 'DIVIDEND' && o.dividendId === d.id);
+        if (!hasMirror) {
+            const tk = normTicker(d.ticker);
+            data.operations.push({
+                id: generateId(),
+                ticker: tk,
+                assetType: inferredAssetType[tk] || 'STOCK',
+                operationType: 'DIVIDEND',
+                date: d.date,
+                quantity: 0,
+                unitPrice: 0,
+                value: normVal(d.value),
+                fees: 0,
+                taxes: 0,
+                notes: d.type || 'Provento',
+                dividendId: d.id
+            });
+        }
+    });
 
     if (data.lastBackupDate === undefined) data.lastBackupDate = null;
     if (data.theme !== 'dark' && data.theme !== 'light') data.theme = 'light';
@@ -145,9 +228,18 @@ function getOperationMeta(type) { return OPERATION_TYPE_META[type] || { label: t
    STORAGE & HELPERS
    ============================================================ */
 class StorageManager {
+    static isQuotaError(e) {
+        if (!e) return false;
+        return e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014;
+    }
     static save(key, data) {
-        try { localStorage.setItem(key, JSON.stringify(data)); return true; }
-        catch (e) { console.error('Erro ao salvar:', e); return false; }
+        try {
+            localStorage.setItem(key, JSON.stringify(data));
+            return { ok: true, isQuotaError: false };
+        } catch (e) {
+            console.error('Erro ao salvar:', e);
+            return { ok: false, isQuotaError: StorageManager.isQuotaError(e), error: e };
+        }
     }
     static load(key) {
         try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; }
@@ -158,8 +250,16 @@ class StorageManager {
         }
     }
     static backup(key) {
-        try { const raw = localStorage.getItem(key); if (raw) localStorage.setItem(key + '_backup', raw); }
-        catch (e) { console.error(e); }
+        try {
+            const raw = localStorage.getItem(key);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return;
+            const { marketCache, indexerCache, benchmarkCache, ...leanBackup } = parsed;
+            localStorage.setItem(key + '_backup', JSON.stringify(leanBackup));
+        } catch (e) {
+            console.error('Erro ao atualizar backup local:', e);
+        }
     }
     static remove(key) { localStorage.removeItem(key); }
 }
@@ -168,6 +268,13 @@ function generateId() { return 'id_' + Date.now().toString(36) + '_' + Math.rand
 function formatDateISO(y, m, d) { return `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`; }
 function parseDateToISO(date) { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
 function getTodayISO() { return parseDateToISO(new Date()); }
+function addMonthsSafe(baseDate, monthsToAdd) {
+    const totalMonths = baseDate.getFullYear() * 12 + baseDate.getMonth() + monthsToAdd;
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonth = ((totalMonths % 12) + 12) % 12;
+    const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+    return new Date(targetYear, targetMonth, Math.min(baseDate.getDate(), lastDay));
+}
 
 function getCurrentYearMonth() {
     const now = new Date();
@@ -185,7 +292,14 @@ function formatYearMonthLabel(ym) {
     return `${getMonthName(m - 1)}/${y}`;
 }
 
+function isPrivacyMode() {
+    return typeof App !== 'undefined' && !!(App.state && App.state.privacyMode);
+}
+
 function formatCurrency(value, maskable = true) {
+    if (maskable && isPrivacyMode()) {
+        return '<span class="secret-money">R$ ***,**</span>';
+    }
     if (value === undefined || value === null || isNaN(value)) value = 0;
     const abs = Math.abs(value);
     const formatted = abs.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -193,7 +307,16 @@ function formatCurrency(value, maskable = true) {
     return maskable ? `<span class="secret-money">${txt}</span>` : txt;
 }
 
-function formatCurrencyPlain(value) {
+function formatSignedCurrency(value, forceSign = null) {
+    if (isPrivacyMode()) {
+        return '<span class="secret-money">R$ ***,**</span>';
+    }
+    const prefix = forceSign !== null ? forceSign : (value >= 0 ? '+' : '');
+    return `${prefix}${formatCurrency(value)}`;
+}
+
+function formatCurrencyPlain(value, maskable = false) {
+    if (maskable && isPrivacyMode()) return 'R$ ***,**';
     if (value === undefined || value === null || isNaN(value)) return 'R$ 0,00';
     const abs = Math.abs(value);
     const formatted = abs.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -201,8 +324,8 @@ function formatCurrencyPlain(value) {
 }
 
 function formatCurrencyCompact(value) {
+    if (isPrivacyMode()) return 'R$ ***,**';
     if (value == null || isNaN(value)) return 'R$ 0';
-    if (window.App && App.state && App.state.privacyMode) return '••••';
     const abs = Math.abs(value);
     if (abs >= 1e6) return 'R$ ' + (value / 1e6).toFixed(1) + 'M';
     if (abs >= 1e3) return 'R$ ' + (value / 1e3).toFixed(1) + 'K';
@@ -653,7 +776,10 @@ const IndexerService = {
     },
     async getAccumulatedFactor(indexer, startDate, endDate, options = {}, force = false) {
         const cacheKey = this._factorCacheKey(indexer, startDate, endDate, options.spread, options.spreadType);
-        if (!force && this._cache[cacheKey]) return this._cache[cacheKey].value;
+        const cached = this._cache[cacheKey];
+        const isTodayQuery = endDate === getTodayISO();
+        const isFresh = cached && (!isTodayQuery || (Date.now() - (cached.timestamp || 0) < 60 * 60 * 1000));
+        if (!force && isFresh) return cached.value;
         if (indexer === 'FIXO') {
             const days = Math.max(0, Math.ceil((parseDate(endDate) - parseDate(startDate)) / (1000 * 60 * 60 * 24)));
             const factor = Math.pow(1 + (options.fixedRate || 0) / 100, days / parseInt(options.daysCount || '252', 10));
@@ -915,7 +1041,7 @@ const MarketService = {
         this._lastSyncAt = new Date();
         SnapshotService.takeSnapshot();
         App.refreshAll();
-        if (price > 0) App.ui.toast(`${ticker}: ${formatCurrencyPlain(price)}`, 'success');
+        if (price > 0) App.ui.toast(`${ticker}: ${formatCurrencyPlain(price, true)}`, 'success');
         else App.ui.toast(`Sem conexão para nova cotação de ${ticker}; mantido valor atual.`, 'info');
     },
     async refreshAllPrices(silent = false) {
@@ -959,15 +1085,150 @@ const MarketService = {
     }
 };
 
+const BenchmarkService = {
+    _cache: {},
+    _isLoading: false,
+    TTL_MS: 6 * 60 * 60 * 1000,
+
+    init() {
+        if (App.state.benchmarkCache && typeof App.state.benchmarkCache === 'object') {
+            this._cache = App.state.benchmarkCache;
+        }
+    },
+
+    _isFresh() {
+        return !!(this._cache && this._cache.fetchedAt && (Date.now() - this._cache.fetchedAt < this.TTL_MS));
+    },
+
+    async _fetchBCBMonthly(seriesCode, startDateISO, endDateISO) {
+        const url = `https://api.bcb.gov.br/dados/serie/bcdata.sgs.${seriesCode}/dados?dataInicial=${formatDateBR(startDateISO)}&dataFinal=${formatDateBR(endDateISO)}&formato=json`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
+        if (!res.ok) throw new Error(`BCB HTTP ${res.status}`);
+        const data = await res.json();
+        const map = {};
+        if (Array.isArray(data)) {
+            data.forEach(item => {
+                const parts = String(item.data || '').split('/');
+                if (parts.length === 3) {
+                    const ym = `${parts[2]}-${parts[1]}`;
+                    const val = parseFloat(String(item.valor).replace(',', '.'));
+                    if (!isNaN(val)) map[ym] = val;
+                }
+            });
+        }
+        return map;
+    },
+
+    async _fetchIbovMonthly() {
+        const token = (App.state.marketSettings?.apiKey || '').trim();
+        const candidates = ['^BVSP', 'BOVA11'];
+        for (const sym of candidates) {
+            try {
+                const base = `https://brapi.dev/api/quote/${encodeURIComponent(sym)}?range=5y&interval=1mo`;
+                const url = token ? `${base}&token=${encodeURIComponent(token)}` : base;
+                const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+                if (!res.ok) continue;
+                const d = await res.json();
+                const hist = d?.results?.[0]?.historicalDataPrice;
+                if (!Array.isArray(hist) || hist.length < 2) continue;
+                const map = {};
+                hist.forEach(pt => {
+                    if (!pt || !pt.date || !pt.close || pt.close <= 0) return;
+                    const dt = new Date(pt.date * 1000);
+                    const ym = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+                    map[ym] = pt.close;
+                });
+                if (Object.keys(map).length >= 2) {
+                    return { map, source: sym };
+                }
+            } catch (e) { /* tenta próximo candidato */ }
+        }
+        return { map: {}, source: '' };
+    },
+
+    async ensureLoaded(force = false) {
+        this.init();
+        if (!force && this._isFresh() && (this._cache.selic || this._cache.ipca || this._cache.ibov)) {
+            return this._cache;
+        }
+        if (this._isLoading || !navigator.onLine) return this._cache;
+        this._isLoading = true;
+        try {
+            const endISO = getTodayISO();
+            const startDt = new Date();
+            startDt.setFullYear(startDt.getFullYear() - 5);
+            const startISO = formatDateISO(startDt.getFullYear(), startDt.getMonth(), 1);
+
+            const [selicRes, ipcaRes, ibovRes] = await Promise.allSettled([
+                this._fetchBCBMonthly('4390', startISO, endISO),
+                this._fetchBCBMonthly('433', startISO, endISO),
+                this._fetchIbovMonthly()
+            ]);
+
+            const next = {
+                selic: (selicRes.status === 'fulfilled' && Object.keys(selicRes.value).length) ? selicRes.value : (this._cache.selic || {}),
+                ipca: (ipcaRes.status === 'fulfilled' && Object.keys(ipcaRes.value).length) ? ipcaRes.value : (this._cache.ipca || {}),
+                ibov: (ibovRes.status === 'fulfilled' && Object.keys(ibovRes.value.map).length) ? ibovRes.value.map : (this._cache.ibov || {}),
+                ibovSource: (ibovRes.status === 'fulfilled' && ibovRes.value.source) ? ibovRes.value.source : (this._cache.ibovSource || '^BVSP'),
+                fetchedAt: Date.now()
+            };
+            this._cache = next;
+            App.state.benchmarkCache = next;
+            App.saveData();
+            return next;
+        } finally {
+            this._isLoading = false;
+        }
+    },
+
+    getCumulativeFactors(monthsList) {
+        const selicMap = this._cache?.selic || {};
+        const ipcaMap = this._cache?.ipca || {};
+        const ibovMap = this._cache?.ibov || {};
+        const selicFactors = [], ipcaFactors = [], ibovFactors = [];
+        let fSelic = 1, fIpca = 1;
+        let baseIbov = null, lastIbov = null;
+
+        monthsList.forEach((ym, idx) => {
+            if (idx > 0) {
+                if (typeof selicMap[ym] === 'number' && !isNaN(selicMap[ym])) fSelic *= (1 + selicMap[ym] / 100);
+                if (typeof ipcaMap[ym] === 'number' && !isNaN(ipcaMap[ym])) fIpca *= (1 + ipcaMap[ym] / 100);
+            }
+            selicFactors.push(fSelic);
+            ipcaFactors.push(fIpca);
+
+            if (typeof ibovMap[ym] === 'number' && ibovMap[ym] > 0) {
+                if (baseIbov === null) baseIbov = ibovMap[ym];
+                lastIbov = ibovMap[ym];
+            }
+            ibovFactors.push(baseIbov && lastIbov ? (lastIbov / baseIbov) : null);
+        });
+
+        return {
+            selic: selicFactors,
+            ipca: ipcaFactors,
+            ibov: ibovFactors,
+            hasSelic: Object.keys(selicMap).length > 0,
+            hasIpca: Object.keys(ipcaMap).length > 0,
+            hasIbov: baseIbov !== null
+        };
+    }
+};
+
 const SnapshotService = {
     takeSnapshot() {
         const positions = PositionEngine.calculatePositions(App.state.operations, App.portfolio.getCurrentPrices());
         const ag = PositionEngine.calculateAggregates(positions);
         const equity = Math.round((ag.totalMarket + ag.totalDividends) * 100) / 100;
+        const invested = Math.round((ag.totalInvested || 0) * 100) / 100;
         const today = getTodayISO();
         const idx = App.state.dailySnapshots.findIndex(s => s.date === today);
-        if (idx !== -1) App.state.dailySnapshots[idx].equity = equity;
-        else App.state.dailySnapshots.push({ date: today, equity });
+        if (idx !== -1) {
+            App.state.dailySnapshots[idx].equity = equity;
+            App.state.dailySnapshots[idx].invested = invested;
+        } else {
+            App.state.dailySnapshots.push({ date: today, equity, invested });
+        }
         if (App.state.dailySnapshots.length > 365) App.state.dailySnapshots = App.state.dailySnapshots.slice(-365);
         App.saveData();
     },
@@ -1066,7 +1327,9 @@ const App = {
         currentScreen: 'dashboard', dashboardFilter: 'month',
         dashboardCustomStart: '', dashboardCustomEnd: '',
         marketCache: {}, marketSettings: { provider: 'brapi', autoUpdate: true, updateInterval: 15, cacheTTL: 5, apiKey: '' },
-        indexerCache: {}
+        quickEntrySettings: { defaultExpenseAccount: '', defaultIncomeAccount: '', autoSuggestCategory: true },
+        indexerCache: {},
+        benchmarkCache: {}
     },
 
     monthSelector: {
@@ -1252,7 +1515,8 @@ const App = {
     },
 
     saveData() {
-        StorageManager.save(CONFIG.STORAGE_KEY, {
+        StorageManager.backup(CONFIG.STORAGE_KEY);
+        const payload = {
             transactions: this.state.transactions,
             goals: this.state.goals,
             budgets: this.state.budgets,
@@ -1270,10 +1534,20 @@ const App = {
             customFundamentals: this.state.customFundamentals,
             marketCache: this.state.marketCache,
             marketSettings: this.state.marketSettings,
+            quickEntrySettings: this.state.quickEntrySettings,
             indexerCache: this.state.indexerCache,
+            benchmarkCache: this.state.benchmarkCache,
             schemaVersion: CONFIG.SCHEMA_VERSION
-        });
-        StorageManager.backup(CONFIG.STORAGE_KEY);
+        };
+        let res = StorageManager.save(CONFIG.STORAGE_KEY, payload);
+        if (!res.ok && res.isQuotaError) {
+            const leanPayload = { ...payload, marketCache: {}, indexerCache: {}, benchmarkCache: {} };
+            res = StorageManager.save(CONFIG.STORAGE_KEY, leanPayload);
+            if (!res.ok && this.ui && typeof this.ui.toast === 'function') {
+                this.ui.toast('Espaço local cheio. Exporte um backup JSON em Configurações.', 'error', 6000);
+            }
+        }
+        return res.ok;
     },
 
     applyTheme() {
@@ -1469,8 +1743,14 @@ const App = {
             c.appendChild(el);
             setTimeout(() => el.remove(), duration);
         },
+        _lockedScrollY: 0,
         openModal(title, bodyHtml, footerHtml = '', size = '') {
             const c = document.getElementById('modalContainer');
+            if (!document.body.classList.contains('modal-open')) {
+                this._lockedScrollY = window.scrollY || window.pageYOffset || 0;
+                document.body.style.top = `-${this._lockedScrollY}px`;
+                document.body.classList.add('modal-open');
+            }
             c.innerHTML = `
                 <div class="modal-overlay" onclick="App.ui.closeModal()">
                     <div class="modal ${size === 'lg' ? 'modal-lg' : ''}" onclick="event.stopPropagation()" role="dialog" aria-modal="true">
@@ -1482,7 +1762,6 @@ const App = {
                         ${footerHtml ? `<div class="modal-footer">${footerHtml}</div>` : ''}
                     </div>
                 </div>`;
-            document.body.classList.add('modal-open');
             if (window.innerWidth > 768) {
                 setTimeout(() => c.querySelector('input:not([type="hidden"]), select, textarea')?.focus(), 80);
             }
@@ -1490,7 +1769,13 @@ const App = {
         closeModal() {
             const c = document.getElementById('modalContainer');
             if (c) c.innerHTML = '';
-            document.body.classList.remove('modal-open');
+            if (document.body.classList.contains('modal-open')) {
+                document.body.classList.remove('modal-open');
+                document.body.style.top = '';
+                window.scrollTo(0, this._lockedScrollY || 0);
+            }
+            if (App.portfolio) App.portfolio._editingOpId = null;
+            if (App.transactions) App.transactions._editingInstallment = false;
         },
         confirm(message, onConfirm) {
             this.openModal(
@@ -1725,7 +2010,7 @@ const App = {
                     : `${sanitizeInput(t.categoria)} · ${sanitizeInput(t.conta)}`;
                 const valHtml = isTrf
                     ? `<span class="font-mono text-accent" style="font-weight:700;"><i class="fas fa-right-left" style="font-size:0.75rem;margin-right:4px;"></i>${formatCurrency(t.valor)}</span>`
-                    : `<span class="${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${t.tipo === 'entrada' ? '+' : '-'}${formatCurrency(t.valor)}</span>`;
+                    : `<span class="${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${formatSignedCurrency(t.valor, t.tipo === 'entrada' ? '+' : '-')}</span>`;
                 return `
                 <div class="flex-between" style="padding:9px 0;border-bottom:1px solid var(--border-light);">
                     <div>
@@ -1791,6 +2076,18 @@ const App = {
             const dark = App.state.theme === 'dark';
             return { text: dark ? '#a0a5b5' : '#6b7280', grid: dark ? '#2d3143' : '#e5e7eb', legend: dark ? '#e8eaed' : '#1a1d23', border: dark ? '#1e2130' : '#ffffff' };
         },
+        _tooltipConfig() {
+            return {
+                callbacks: {
+                    label(ctx) {
+                        const label = ctx.dataset?.label || ctx.label || '';
+                        const val = typeof ctx.parsed === 'object' ? ctx.parsed.y : ctx.parsed;
+                        const formatted = isPrivacyMode() ? 'R$ ***,**' : formatCurrencyPlain(val);
+                        return label ? `${label}: ${formatted}` : formatted;
+                    }
+                }
+            };
+        },
         renderPizza(txs) {
             this.destroy('pizza');
             const byCat = {};
@@ -1803,7 +2100,7 @@ const App = {
             this.instances.pizza = new Chart(canvas.getContext('2d'), {
                 type: 'doughnut',
                 data: { labels, datasets: [{ data: Object.values(byCat), backgroundColor: palette.slice(0, labels.length), borderColor: c.border, borderWidth: 3 }] },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { color: c.legend, font: { size: 11 } } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'right', labels: { color: c.legend, font: { size: 11 } } }, tooltip: this._tooltipConfig() } }
             });
         },
         renderBarras(txs) {
@@ -1815,7 +2112,7 @@ const App = {
             this.instances.barras = new Chart(canvas.getContext('2d'), {
                 type: 'bar',
                 data: { labels: ['Receitas', 'Despesas'], datasets: [{ data: [e, s], backgroundColor: ['#00b894', '#e17055'], borderRadius: 8 }] },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: this._tooltipConfig() }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
             });
         },
         renderLinha() {
@@ -1832,7 +2129,7 @@ const App = {
             this.instances.linha = new Chart(canvas.getContext('2d'), {
                 type: 'line',
                 data: { labels, datasets: [{ label: 'Saldo Acumulado', data, borderColor: '#6c5ce7', backgroundColor: 'rgba(108,92,231,0.12)', fill: true, tension: 0.35, pointRadius: 3 }] },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend } } }, scales: { y: { ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend } }, tooltip: this._tooltipConfig() }, scales: { y: { ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
             });
         },
         renderCardUsage() {
@@ -1852,7 +2149,7 @@ const App = {
                         { label: 'Disponível', data: disp, backgroundColor: '#00b894', borderRadius: 6, stack: 's' }
                     ]
                 },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } } }, scales: { y: { stacked: true, beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { stacked: true, ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } }, tooltip: this._tooltipConfig() }, scales: { y: { stacked: true, beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { stacked: true, ticks: { color: c.text }, grid: { display: false } } } }
             });
         },
         renderMonthlySpending() {
@@ -1871,7 +2168,7 @@ const App = {
                         { label: 'Despesas', data: months.map(m => App.state.transactions.filter(t => !isInvoicePaymentTx(t) && t.tipo === 'saida' && t.data.startsWith(m)).reduce((s, t) => s + t.valor, 0)), backgroundColor: '#e17055', borderRadius: 6 }
                     ]
                 },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } } }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } }, tooltip: this._tooltipConfig() }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
             });
         },
         renderCardEvolution() {
@@ -1894,7 +2191,7 @@ const App = {
                         borderWidth: 2.5, tension: 0.3, fill: false
                     }))
                 },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } } }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: c.legend, font: { size: 11 } } }, tooltip: this._tooltipConfig() }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
             });
         },
         renderDividendsMonthly() {
@@ -1911,7 +2208,7 @@ const App = {
                     labels: months.map(m => { const [y, mo] = m.split('-'); return `${getMonthShort(parseInt(mo) - 1)}/${y.substring(2)}`; }),
                     datasets: [{ label: 'Proventos (R$)', data: vals, backgroundColor: '#00b894', borderRadius: 7 }]
                 },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false }, tooltip: this._tooltipConfig() }, scales: { y: { beginAtZero: true, ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text }, grid: { display: false } } } }
             });
         }
     },
@@ -1931,29 +2228,135 @@ const App = {
             return (cats[tipo] && cats[tipo].length) ? cats[tipo] : (DEFAULT_CATEGORIES[tipo] || DEFAULT_CATEGORIES.saida);
         },
 
+        _quickCatManuallyChanged: false,
+        _modalCatManuallyChanged: false,
+        _modalAccManuallyChanged: false,
+
+        _normalizeText(str) {
+            return String(str || '')
+                .toLowerCase()
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .trim();
+        },
+
+        getDefaultAccountValue(tipo = 'saida') {
+            const accounts = AccountService.getAccounts();
+            const cards = App.state.cards || [];
+            const qes = App.state.quickEntrySettings || {};
+            const pref = tipo === 'entrada' ? qes.defaultIncomeAccount : qes.defaultExpenseAccount;
+            if (pref) {
+                if (pref.startsWith('acc:') && accounts.includes(pref.substring(4))) return pref;
+                if (tipo === 'saida' && pref.startsWith('card:') && cards.some(c => c.id === pref.substring(5))) return pref;
+            }
+            return `acc:${accounts[0]}`;
+        },
+
+        getTopCategories(tipo = 'saida', limit = 5) {
+            const cats = this._getCategories(tipo);
+            const counts = {};
+            (App.state.transactions || []).forEach(t => {
+                if (t.tipo === tipo && t.categoria && cats.includes(t.categoria)) {
+                    counts[t.categoria] = (counts[t.categoria] || 0) + 1;
+                }
+            });
+            return [...cats].sort((a, b) => (counts[b] || 0) - (counts[a] || 0)).slice(0, limit);
+        },
+
+        suggestCategoryByTitle(title, tipo = 'saida') {
+            const qes = App.state.quickEntrySettings || {};
+            if (qes.autoSuggestCategory === false) return null;
+            const norm = this._normalizeText(title);
+            if (norm.length < 2) return null;
+            const cats = this._getCategories(tipo);
+            if (!cats.length) return null;
+
+            const scoreByCat = {};
+            const txs = App.state.transactions || [];
+            for (let i = txs.length - 1; i >= 0; i--) {
+                const t = txs[i];
+                if (t.tipo !== tipo || !t.categoria || !cats.includes(t.categoria)) continue;
+                const dNorm = this._normalizeText(t.descricao);
+                if (!dNorm || dNorm.length < 2) continue;
+                let pts = 0;
+                if (dNorm === norm) pts = 10;
+                else if (dNorm.startsWith(norm) || norm.startsWith(dNorm)) pts = 6;
+                else if (norm.length >= 3 && (dNorm.includes(norm) || norm.includes(dNorm))) pts = 3;
+                if (pts > 0) scoreByCat[t.categoria] = (scoreByCat[t.categoria] || 0) + pts;
+            }
+            const bestHist = Object.entries(scoreByCat).sort((a, b) => b[1] - a[1])[0];
+            if (bestHist && bestHist[1] >= 3) {
+                return { category: bestHist[0], source: 'historico' };
+            }
+
+            const keywordMap = tipo === 'entrada' ? {
+                'Salário': ['salario', 'holerite', 'pagamento', 'folha', '13o', 'ferias', 'prolabore'],
+                'Investimentos': ['dividendo', 'provento', 'jcp', 'rendimento', 'cdb', 'fii', 'tesouro', 'resgate'],
+                'Freelance': ['freela', 'freelance', 'projeto', 'consultoria', 'aula', 'servico'],
+                'Reembolso': ['reembolso', 'estorno', 'cashback', 'devolucao'],
+                'Venda': ['venda', 'olx', 'mercado livre', 'enjoei', 'desapego'],
+                'Bolsa': ['bolsa', 'fapesp', 'cnpq', 'capes', 'auxilio'],
+                'Renda Extra': ['extra', 'pix', 'comissao', 'bonus', 'premio']
+            } : {
+                'Alimentação': ['mercado', 'supermercado', 'atacadao', 'assai', 'carrefour', 'padaria', 'acougue', 'hortifruti', 'ifood', 'rappi', 'restaurante', 'lanche', 'pizza', 'burger', 'cafe', 'almoco', 'jantar', 'marmita', 'sorvete', 'acai', 'bebida'],
+                'Transporte': ['uber', '99', 'taxi', 'gasolina', 'etanol', 'combustivel', 'posto', 'shell', 'ipiranga', 'estacionamento', 'pedagio', 'onibus', 'metro', 'passagem', 'oficina', 'mecanico', 'pneu'],
+                'Moradia': ['aluguel', 'condominio', 'energia', 'luz', 'cpfl', 'enel', 'agua', 'sabesp', 'gas', 'internet', 'vivo', 'claro', 'tim', 'iptu', 'reforma', 'moveis'],
+                'Saúde': ['farmacia', 'drogaria', 'drogasil', 'raia', 'pague menos', 'remedio', 'medico', 'consulta', 'dentista', 'exame', 'laboratorio', 'hospital', 'plano de saude', 'unimed', 'academia', 'psicologo'],
+                'Assinaturas': ['netflix', 'spotify', 'youtube', 'prime', 'amazon prime', 'disney', 'max', 'hbo', 'globoplay', 'icloud', 'google one', 'chatgpt', 'gemini', 'assinatura', 'mensalidade'],
+                'Lazer': ['cinema', 'ingresso', 'show', 'bar', 'viagem', 'hotel', 'airbnb', 'passeio', 'jogo', 'steam', 'playstation', 'xbox', 'futebol', 'festa'],
+                'Compras': ['amazon', 'mercado livre', 'shopee', 'shein', 'magalu', 'americanas', 'roupa', 'tenis', 'calcado', 'shopping', 'presente', 'eletronico', 'celular'],
+                'Educação': ['curso', 'livro', 'faculdade', 'escola', 'udemy', 'alura', 'papelaria', 'material', 'ingles'],
+                'Serviços': ['barbearia', 'cabeleireiro', 'salao', 'manicure', 'lavanderia', 'correios', 'frete', 'cartorio', 'conserto', 'manutencao'],
+                'Impostos': ['imposto', 'ipva', 'irpf', 'taxa', 'darf', 'multa', 'detran', 'anuidade', 'tarifa']
+            };
+
+            for (const [catName, words] of Object.entries(keywordMap)) {
+                const targetCat = cats.find(c => this._normalizeText(c) === this._normalizeText(catName));
+                if (!targetCat) continue;
+                if (words.some(w => norm.includes(w))) {
+                    return { category: targetCat, source: 'sugestao' };
+                }
+            }
+            return null;
+        },
+
         _buildAccountOnlyOptionsHTML(selectedVal = '') {
             const accounts = AccountService.getAccounts();
             const chosen = accounts.includes(selectedVal) ? selectedVal : accounts[0];
             return accounts.map(a => {
                 const bal = AccountService.getAccountBalance(a);
-                return `<option value="acc:${escapeAttr(a)}" ${chosen === a ? 'selected' : ''}>${sanitizeInput(a)} (${formatCurrencyPlain(bal)})</option>`;
+                return `<option value="acc:${escapeAttr(a)}" ${chosen === a ? 'selected' : ''}>${sanitizeInput(a)} (${formatCurrencyPlain(bal, true)})</option>`;
             }).join('');
         },
 
-        _buildAccountOptionsHTML(selectedVal = 'acc:Conta Corrente') {
+        _buildAccountOptionsHTML(selectedVal = '', tipo = 'saida') {
             const accounts = AccountService.getAccounts();
-            const accOpts = accounts.map(a => `<option value="acc:${escapeAttr(a)}" ${selectedVal === `acc:${a}` ? 'selected' : ''}>${sanitizeInput(a)}</option>`).join('');
-            const cardOpts = (App.state.cards || []).map(c => `<option value="card:${c.id}" ${selectedVal === `card:${c.id}` ? 'selected' : ''}>💳 ${sanitizeInput(c.nome)}</option>`).join('');
-            return `<optgroup label="Contas">${accOpts}</optgroup>${cardOpts ? `<optgroup label="Cartões de Crédito">${cardOpts}</optgroup>` : ''}`;
+            const cards = App.state.cards || [];
+            const defaultVal = this.getDefaultAccountValue(tipo || 'saida');
+            const chosen = selectedVal || defaultVal;
+            const accOpts = accounts.map(a => {
+                const val = `acc:${a}`;
+                const star = val === defaultVal ? '★ ' : '';
+                return `<option value="${escapeAttr(val)}" ${chosen === val ? 'selected' : ''}>${star}${sanitizeInput(a)}</option>`;
+            }).join('');
+            const cardOpts = cards.map(c => {
+                const val = `card:${c.id}`;
+                const star = val === defaultVal ? '★ ' : '';
+                return `<option value="${escapeAttr(val)}" ${chosen === val ? 'selected' : ''}>${star}💳 ${sanitizeInput(c.nome)}</option>`;
+            }).join('');
+            const accGroup = `<optgroup label="Contas">${accOpts}</optgroup>`;
+            const cardGroup = cardOpts ? `<optgroup label="Cartões de Crédito">${cardOpts}</optgroup>` : '';
+            return (defaultVal.startsWith('card:') && cardGroup) ? (cardGroup + accGroup) : (accGroup + cardGroup);
         },
 
         initQuickBar() {
             const dEl = document.getElementById('quickData');
             if (dEl && !dEl.value) dEl.value = getTodayISO();
-            this._syncQuickBarFields();
+            this._quickCatManuallyChanged = false;
+            this._syncQuickBarFields(true);
         },
 
-        _syncQuickBarFields() {
+        _syncQuickBarFields(useDefaultAccount = false) {
             const isTrf = this._quickType === 'transferencia';
             const catField = document.getElementById('quickCategoriaField');
             const contaLbl = document.getElementById('quickContaLabel');
@@ -1962,21 +2365,24 @@ const App = {
             const destSel = document.getElementById('quickContaDestino');
             const chipsLabel = document.getElementById('quickChipsLabel');
             const chipsBox = document.getElementById('quickCategoryChips');
+            const hintEl = document.getElementById('quickAutoCatHint');
 
             if (catField) catField.style.display = isTrf ? 'none' : '';
             if (destField) destField.style.display = isTrf ? '' : 'none';
             if (contaLbl) contaLbl.textContent = isTrf ? 'Conta de Origem' : 'Conta / Cartão';
             if (chipsLabel) chipsLabel.style.display = isTrf ? 'none' : '';
             if (chipsBox) chipsBox.style.display = isTrf ? 'none' : '';
+            if (hintEl && isTrf) hintEl.style.display = 'none';
 
             const accounts = AccountService.getAccounts();
             if (contaSel) {
-                const prev = contaSel.value || `acc:${accounts[0]}`;
+                const defAcc = this.getDefaultAccountValue(this._quickType);
+                const prev = useDefaultAccount ? defAcc : (contaSel.value || defAcc);
                 if (isTrf) {
                     const prevAcc = prev.startsWith('acc:') ? prev.substring(4) : accounts[0];
                     contaSel.innerHTML = this._buildAccountOnlyOptionsHTML(prevAcc);
                 } else {
-                    contaSel.innerHTML = this._buildAccountOptionsHTML(prev);
+                    contaSel.innerHTML = this._buildAccountOptionsHTML(prev, this._quickType);
                 }
             }
             if (destSel && isTrf) {
@@ -1991,13 +2397,17 @@ const App = {
 
         setQuickType(tipo) {
             this._quickType = tipo;
+            this._quickCatManuallyChanged = false;
             document.querySelectorAll('#quickTypeToggle .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-type') === tipo));
-            this._syncQuickBarFields();
+            this._syncQuickBarFields(true);
+            const descVal = document.getElementById('quickDescricao')?.value || '';
+            if (descVal && tipo !== 'transferencia') this.onQuickDescriptionInput(descVal);
             document.getElementById('quickValor')?.focus();
         },
 
         renderQuickCategories() {
             const cats = this._getCategories(this._quickType);
+            const topCats = this.getTopCategories(this._quickType, 6);
             const sel = document.getElementById('quickCategoria');
             const chips = document.getElementById('quickCategoryChips');
             if (sel) {
@@ -2006,20 +2416,49 @@ const App = {
             }
             if (chips) {
                 const activeCat = sel?.value || cats[0];
-                chips.innerHTML = cats.slice(0, 6).map(c =>
+                chips.innerHTML = topCats.map(c =>
                     `<button type="button" class="chip-btn ${c === activeCat ? 'active' : ''}" onclick="App.transactions.pickQuickCategory('${escapeAttr(c)}')">${sanitizeInput(c)}</button>`
                 ).join('');
             }
         },
 
         pickQuickCategory(cat) {
+            this._quickCatManuallyChanged = true;
             const sel = document.getElementById('quickCategoria');
             if (sel) sel.value = cat;
+            const hintEl = document.getElementById('quickAutoCatHint');
+            if (hintEl) hintEl.style.display = 'none';
             this.renderQuickCategories();
             const vEl = document.getElementById('quickValor');
             const descEl = document.getElementById('quickDescricao');
             if (vEl && !vEl.value) vEl.focus();
             else if (descEl) descEl.focus();
+        },
+
+        onQuickCategoryManualChange() {
+            this._quickCatManuallyChanged = true;
+            const hintEl = document.getElementById('quickAutoCatHint');
+            if (hintEl) hintEl.style.display = 'none';
+            this.renderQuickCategories();
+        },
+
+        onQuickDescriptionInput(val) {
+            if (this._quickType === 'transferencia' || this._quickCatManuallyChanged) return;
+            const hintEl = document.getElementById('quickAutoCatHint');
+            const suggestion = this.suggestCategoryByTitle(val, this._quickType);
+            if (!suggestion) {
+                if (hintEl) hintEl.style.display = 'none';
+                return;
+            }
+            const sel = document.getElementById('quickCategoria');
+            if (sel && sel.value !== suggestion.category) {
+                sel.value = suggestion.category;
+                this.renderQuickCategories();
+            }
+            if (hintEl) {
+                hintEl.textContent = suggestion.source === 'historico' ? '✨ Histórico' : '✨ Auto';
+                hintEl.style.display = 'inline-flex';
+            }
         },
 
         saveQuick(e) {
@@ -2051,9 +2490,10 @@ const App = {
                     recorrente: false, parcelas: 1, parcelaAtual: 1
                 });
                 App.saveData();
-                App.ui.toast(`Transferência de ${formatCurrencyPlain(valor)} (${contaOrigem} → ${contaDestino}) salva!`, 'success', 2400);
+                App.ui.toast(`Transferência de ${formatCurrencyPlain(valor, true)} (${contaOrigem} → ${contaDestino}) salva!`, 'success', 2400);
                 vEl.value = '';
                 descEl.value = '';
+                this._quickCatManuallyChanged = false;
                 this.refresh();
                 vEl.focus();
                 return;
@@ -2062,7 +2502,7 @@ const App = {
             const cats = this._getCategories(this._quickType);
             const categoria = catEl?.value || cats[0];
             const descricao = sanitizeInput(descEl?.value) || categoria;
-            const contaRaw = contaEl?.value || `acc:${AccountService.getAccounts()[0]}`;
+            const contaRaw = contaEl?.value || this.getDefaultAccountValue(this._quickType);
 
             let conta = AccountService.getAccounts()[0], cardId = null;
             if (contaRaw.startsWith('card:')) {
@@ -2079,9 +2519,12 @@ const App = {
                 recorrente: false, parcelas: 1, parcelaAtual: 1
             });
             App.saveData();
-            App.ui.toast(`${this._quickType === 'entrada' ? '+' : '-'}${formatCurrencyPlain(valor)} (${descricao}) anotado!`, 'success', 2200);
+            App.ui.toast(`${isPrivacyMode() ? '' : (this._quickType === 'entrada' ? '+' : '-')}${formatCurrencyPlain(valor, true)} (${descricao}) anotado!`, 'success', 2200);
             vEl.value = '';
             descEl.value = '';
+            this._quickCatManuallyChanged = false;
+            const hintEl = document.getElementById('quickAutoCatHint');
+            if (hintEl) hintEl.style.display = 'none';
             this.refresh();
             vEl.focus();
         },
@@ -2141,8 +2584,13 @@ const App = {
             };
             this._modalTipo = d.tipo || 'saida';
             this._editingInstallment = isEdit && !!(d.installmentGroupId || (d.parcelas && d.parcelas > 1));
+            this._modalCatManuallyChanged = isEdit || (isPreset && !!d.categoria);
+            this._modalAccManuallyChanged = isEdit || isPreset;
             const isTrf = this._modalTipo === 'transferencia';
-            const selAcc = d.cardId ? `card:${d.cardId}` : `acc:${d.conta || accounts[0]}`;
+            const selAcc = (isEdit || isPreset)
+                ? (d.cardId ? `card:${d.cardId}` : `acc:${d.conta || accounts[0]}`)
+                : this.getDefaultAccountValue(this._modalTipo);
+            const isDefaultCard = selAcc.startsWith('card:') && this._modalTipo === 'saida';
             const origemVal = d.contaOrigem || d.conta || accounts[0];
             const destinoVal = d.contaDestino || accounts.find(a => a !== origemVal) || accounts[0];
 
@@ -2186,12 +2634,21 @@ const App = {
                     </div>
                 </div>
                 <div class="form-row">
-                    <div class="form-group"><label class="form-label">Descrição</label><input type="text" class="form-input" id="txDescricao" value="${escapeAttr(d.descricao)}" placeholder="Ex: Supermercado, Salário, Aporte..."></div>
-                    <div class="form-group" id="txCategoriaGroup" style="${isTrf ? 'display:none;' : ''}"><label class="form-label">Categoria *</label><select class="form-select" id="txCategoria"></select></div>
+                    <div class="form-group">
+                        <label class="form-label">Descrição</label>
+                        <input type="text" class="form-input" id="txDescricao" value="${escapeAttr(d.descricao)}" placeholder="Ex: Supermercado, Uber, Salário..." oninput="App.transactions.onModalDescriptionInput(this.value)">
+                    </div>
+                    <div class="form-group" id="txCategoriaGroup" style="${isTrf ? 'display:none;' : ''}">
+                        <label class="form-label">Categoria * <span class="auto-cat-badge" id="modalAutoCatHint" style="display:none;"></span></label>
+                        <select class="form-select" id="txCategoria" onchange="App.transactions.onModalCategoryManualChange()"></select>
+                    </div>
+                </div>
+                <div class="form-group" id="txModalCategoryChipsGroup" style="${isTrf ? 'display:none;' : ''};margin-top:-8px;">
+                    <div class="modal-cat-chips" id="txModalCategoryChips"></div>
                 </div>
                 <div class="form-group" id="txStandardAccountGroup" style="${isTrf ? 'display:none;' : ''}">
                     <label class="form-label">Conta / Cartão *</label>
-                    <select class="form-select" id="txConta" onchange="App.transactions.onAccountChange()">${this._buildAccountOptionsHTML(selAcc)}</select>
+                    <select class="form-select" id="txConta" onchange="App.transactions.onAccountChange(true)">${this._buildAccountOptionsHTML(selAcc, this._modalTipo)}</select>
                 </div>
                 <div class="form-row" id="txTransferAccountsGroup" style="${isTrf ? '' : 'display:none;'}">
                     <div class="form-group">
@@ -2203,7 +2660,7 @@ const App = {
                         <select class="form-select" id="txContaDestino">${this._buildAccountOnlyOptionsHTML(destinoVal)}</select>
                     </div>
                 </div>
-                <div class="form-row" id="installmentRow" style="${(!isTrf && !this._editingInstallment && d.cardId) ? '' : 'display:none;'}">
+                <div class="form-row" id="installmentRow" style="${(!isTrf && !this._editingInstallment && isDefaultCard) ? '' : 'display:none;'}">
                     <div class="form-group">
                         <label class="form-label">Parcelas</label>
                         <input type="number" min="1" max="48" class="form-input" id="txParcelas" value="${d.parcelas || 1}" oninput="App.transactions.updateInstallmentPreview()">
@@ -2218,30 +2675,43 @@ const App = {
                 </div>
                 <input type="hidden" id="txId" value="${isEdit ? d.id : ''}">`;
 
-            const footer = `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button>${isEdit ? `<button class="btn btn-danger" onclick="App.transactions.delete('${d.id}')">Excluir</button>` : ''}<button class="btn btn-primary" id="btnSaveTx">Salvar</button>`;
+            const footer = `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button>${isEdit ? `<button class="btn btn-danger" onclick="App.transactions.delete('${d.id}')">Excluir</button>` : `<button class="btn btn-secondary" id="btnSaveTxAddMore"><i class="fas fa-plus"></i> Salvar e +1</button>`}<button class="btn btn-primary" id="btnSaveTx">Salvar</button>`;
             App.ui.openModal(isEdit ? 'Editar Anotação' : (isTrf ? 'Nova Transferência' : 'Nova Anotação'), body, footer);
             if (!isTrf) this.updateCategorias(d.categoria);
-            document.getElementById('btnSaveTx').onclick = () => this.save(isEdit);
+            document.getElementById('btnSaveTx').onclick = () => this.save(isEdit, false);
+            const addMoreBtn = document.getElementById('btnSaveTxAddMore');
+            if (addMoreBtn) addMoreBtn.onclick = () => this.save(false, true);
         },
 
         setModalTipo(tipo) {
             this._modalTipo = tipo;
+            this._modalCatManuallyChanged = false;
             document.querySelectorAll('#txModalTypeToggle .seg-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-type') === tipo));
             const isTrf = tipo === 'transferencia';
             const catGrp = document.getElementById('txCategoriaGroup');
+            const chipsGrp = document.getElementById('txModalCategoryChipsGroup');
             const stdAcc = document.getElementById('txStandardAccountGroup');
             const trfAcc = document.getElementById('txTransferAccountsGroup');
             const instRow = document.getElementById('installmentRow');
             const recGrp = document.getElementById('txRecorrenteGroup');
+            const hintEl = document.getElementById('modalAutoCatHint');
 
             if (catGrp) catGrp.style.display = isTrf ? 'none' : '';
+            if (chipsGrp) chipsGrp.style.display = isTrf ? 'none' : '';
             if (stdAcc) stdAcc.style.display = isTrf ? 'none' : '';
             if (trfAcc) trfAcc.style.display = isTrf ? '' : 'none';
             if (recGrp) recGrp.style.display = (isTrf || this._editingInstallment) ? 'none' : '';
+            if (hintEl) hintEl.style.display = 'none';
 
             if (!isTrf) {
+                if (!this._modalAccManuallyChanged) {
+                    const contaSel = document.getElementById('txConta');
+                    if (contaSel) contaSel.innerHTML = this._buildAccountOptionsHTML(this.getDefaultAccountValue(tipo), tipo);
+                }
                 this.updateCategorias();
-                this.onAccountChange();
+                const descVal = document.getElementById('txDescricao')?.value || '';
+                if (descVal) this.onModalDescriptionInput(descVal);
+                this.onAccountChange(false);
             } else if (instRow) {
                 instRow.style.display = 'none';
             }
@@ -2251,10 +2721,58 @@ const App = {
             const sel = document.getElementById('txCategoria');
             if (!sel) return;
             const cats = this._getCategories(this._modalTipo);
-            sel.innerHTML = cats.map(c => `<option value="${escapeAttr(c)}" ${c === selected ? 'selected' : ''}>${sanitizeInput(c)}</option>`).join('');
+            const active = (selected && cats.includes(selected)) ? selected : cats[0];
+            sel.innerHTML = cats.map(c => `<option value="${escapeAttr(c)}" ${c === active ? 'selected' : ''}>${sanitizeInput(c)}</option>`).join('');
+            this.renderModalCategoryChips();
         },
 
-        onAccountChange() {
+        renderModalCategoryChips() {
+            const box = document.getElementById('txModalCategoryChips');
+            if (!box || this._modalTipo === 'transferencia') return;
+            const activeCat = document.getElementById('txCategoria')?.value || '';
+            const topCats = this.getTopCategories(this._modalTipo, 5);
+            box.innerHTML = topCats.map(c =>
+                `<button type="button" class="chip-btn ${c === activeCat ? 'active' : ''}" onclick="App.transactions.pickModalCategory('${escapeAttr(c)}')">${sanitizeInput(c)}</button>`
+            ).join('');
+        },
+
+        pickModalCategory(cat) {
+            this._modalCatManuallyChanged = true;
+            const sel = document.getElementById('txCategoria');
+            if (sel) sel.value = cat;
+            const hintEl = document.getElementById('modalAutoCatHint');
+            if (hintEl) hintEl.style.display = 'none';
+            this.renderModalCategoryChips();
+        },
+
+        onModalCategoryManualChange() {
+            this._modalCatManuallyChanged = true;
+            const hintEl = document.getElementById('modalAutoCatHint');
+            if (hintEl) hintEl.style.display = 'none';
+            this.renderModalCategoryChips();
+        },
+
+        onModalDescriptionInput(val) {
+            if (this._modalTipo === 'transferencia' || this._modalCatManuallyChanged) return;
+            const hintEl = document.getElementById('modalAutoCatHint');
+            const suggestion = this.suggestCategoryByTitle(val, this._modalTipo);
+            if (!suggestion) {
+                if (hintEl) hintEl.style.display = 'none';
+                return;
+            }
+            const sel = document.getElementById('txCategoria');
+            if (sel && sel.value !== suggestion.category) {
+                sel.value = suggestion.category;
+                this.renderModalCategoryChips();
+            }
+            if (hintEl) {
+                hintEl.textContent = suggestion.source === 'historico' ? '✨ Do seu histórico' : '✨ Sugerido';
+                hintEl.style.display = 'inline-flex';
+            }
+        },
+
+        onAccountChange(isManual = false) {
+            if (isManual) this._modalAccManuallyChanged = true;
             if (this._modalTipo === 'transferencia' || this._editingInstallment) {
                 const r = document.getElementById('installmentRow');
                 if (r) r.style.display = 'none';
@@ -2269,7 +2787,7 @@ const App = {
         _installmentText(val, parc) {
             const v = parseFloat(val) || 0, p = parseInt(parc) || 1;
             if (p <= 1 || v <= 0) return 'À vista';
-            return `${p}x de ${formatCurrencyPlain(v / p)}`;
+            return `${p}x de ${formatCurrencyPlain(v / p, true)}`;
         },
 
         updateInstallmentPreview() {
@@ -2277,7 +2795,9 @@ const App = {
             if (el) el.textContent = this._installmentText(document.getElementById('txValor')?.value, document.getElementById('txParcelas')?.value);
         },
 
-        save(isEdit) {
+        _isSaving: false,
+        save(isEdit, keepOpen = false) {
+            if (this._isSaving) return;
             const id = document.getElementById('txId').value || generateId();
             const valor = parseFloat(document.getElementById('txValor').value);
             const data = document.getElementById('txData').value;
@@ -2317,111 +2837,142 @@ const App = {
                 }
             }
 
-            if (isEdit) {
-                const oldIdx = App.state.transactions.findIndex(t => t.id === id);
-                const old = oldIdx !== -1 ? App.state.transactions[oldIdx] : null;
-
-                if (old && old.installmentGroupId && old.parcelas > 1) {
-                    const scope = document.querySelector('input[name="txEditScope"]:checked')?.value || 'single';
-                    if (scope === 'future') {
-                        const dateChanged = old.data !== data;
-                        const newBaseDate = parseDate(data);
-                        const startParcela = old.parcelaAtual || 1;
-                        let updatedCount = 0;
-
-                        App.state.transactions = App.state.transactions.map(t => {
-                            if (t.installmentGroupId === old.installmentGroupId && (t.parcelaAtual || 1) >= startParcela) {
-                                let updatedDate = t.data;
-                                if (dateChanged) {
-                                    const dt = new Date(newBaseDate);
-                                    dt.setMonth(dt.getMonth() + ((t.parcelaAtual || 1) - startParcela));
-                                    updatedDate = parseDateToISO(dt);
-                                }
-                                updatedCount++;
-                                return {
-                                    ...t,
-                                    data: updatedDate,
-                                    valor,
-                                    tipo,
-                                    categoria,
-                                    conta,
-                                    contaOrigem: tipo === 'transferencia' ? contaOrigem : undefined,
-                                    contaDestino: tipo === 'transferencia' ? contaDestino : undefined,
-                                    cardId,
-                                    descricao
-                                };
-                            }
-                            return t;
-                        });
-                        App.saveData();
-                        App.ui.closeModal();
-                        App.ui.toast(`${updatedCount} parcela${updatedCount !== 1 ? 's' : ''} atualizada${updatedCount !== 1 ? 's' : ''}!`, 'success');
-                        App.refreshAll();
-                        return;
-                    } else {
-                        App.state.transactions[oldIdx] = {
-                            ...old,
-                            data, valor, tipo, categoria, conta,
-                            contaOrigem: tipo === 'transferencia' ? contaOrigem : undefined,
-                            contaDestino: tipo === 'transferencia' ? contaDestino : undefined,
-                            cardId, descricao
-                        };
-                        App.saveData();
-                        App.ui.closeModal();
-                        App.ui.toast(`Parcela ${old.parcelaAtual}/${old.parcelas} atualizada!`, 'success');
-                        App.refreshAll();
-                        return;
-                    }
-                } else {
-                    const updatedTx = {
-                        ...(old || {}),
-                        id, data, valor, tipo, categoria, conta, cardId, descricao,
-                        recorrente: tipo === 'transferencia' ? false : recorrente,
-                        parcelas: old?.parcelas || 1,
-                        parcelaAtual: old?.parcelaAtual || 1
+            const saveBtn = document.getElementById('btnSaveTx');
+            this._isSaving = true;
+            if (saveBtn) saveBtn.disabled = true;
+            try {
+                const buildCleanInstallmentUpdate = (baseTx, nextDate) => {
+                    const updated = {
+                        ...baseTx,
+                        data: nextDate,
+                        valor,
+                        tipo,
+                        categoria,
+                        conta,
+                        cardId: tipo === 'transferencia' ? null : cardId,
+                        descricao,
+                        recorrente: tipo === 'transferencia' ? false : (baseTx.recorrente || false)
                     };
                     if (tipo === 'transferencia') {
-                        updatedTx.contaOrigem = contaOrigem;
-                        updatedTx.contaDestino = contaDestino;
+                        updated.contaOrigem = contaOrigem;
+                        updated.contaDestino = contaDestino;
                     } else {
-                        delete updatedTx.contaOrigem;
-                        delete updatedTx.contaDestino;
+                        delete updated.contaOrigem;
+                        delete updated.contaDestino;
                     }
-                    if (oldIdx !== -1) App.state.transactions[oldIdx] = updatedTx;
-                    else App.state.transactions.push(updatedTx);
-                }
-            } else if (cardId && tipo === 'saida' && parcelas > 1) {
-                const groupId = generateId();
-                const baseVal = Math.floor((valor / parcelas) * 100) / 100;
-                const lastVal = Math.round((valor - baseVal * (parcelas - 1)) * 100) / 100;
-                const baseDate = parseDate(data);
-                for (let i = 0; i < parcelas; i++) {
-                    const dt = new Date(baseDate);
-                    dt.setMonth(dt.getMonth() + i);
-                    App.state.transactions.push({
-                        id: generateId(), data: parseDateToISO(dt),
-                        valor: i === parcelas - 1 ? lastVal : baseVal,
-                        tipo, categoria, conta, cardId, descricao,
-                        recorrente: false, parcelas, parcelaAtual: i + 1, installmentGroupId: groupId
-                    });
-                }
-            } else {
-                const newTx = {
-                    id, data, valor, tipo, categoria, conta, cardId, descricao,
-                    recorrente: tipo === 'transferencia' ? false : recorrente,
-                    parcelas: 1, parcelaAtual: 1
+                    if (tipo === 'transferencia' || !updated.cardId) {
+                        delete updated.installmentGroupId;
+                        updated.parcelas = 1;
+                        updated.parcelaAtual = 1;
+                    }
+                    return updated;
                 };
-                if (tipo === 'transferencia') {
-                    newTx.contaOrigem = contaOrigem;
-                    newTx.contaDestino = contaDestino;
-                }
-                App.state.transactions.push(newTx);
-            }
 
-            App.saveData();
-            App.ui.closeModal();
-            App.ui.toast(tipo === 'transferencia' ? 'Transferência salva!' : 'Anotação salva!', 'success');
-            App.refreshAll();
+                if (isEdit) {
+                    const oldIdx = App.state.transactions.findIndex(t => t.id === id);
+                    const old = oldIdx !== -1 ? App.state.transactions[oldIdx] : null;
+
+                    if (old && old.installmentGroupId && old.parcelas > 1) {
+                        const scope = document.querySelector('input[name="txEditScope"]:checked')?.value || 'single';
+                        if (scope === 'future') {
+                            const dateChanged = old.data !== data;
+                            const newBaseDate = parseDate(data);
+                            const startParcela = old.parcelaAtual || 1;
+                            let updatedCount = 0;
+
+                            App.state.transactions = App.state.transactions.map(t => {
+                                if (t.installmentGroupId === old.installmentGroupId && (t.parcelaAtual || 1) >= startParcela) {
+                                    let updatedDate = t.data;
+                                    if (dateChanged) {
+                                        const dt = addMonthsSafe(newBaseDate, (t.parcelaAtual || 1) - startParcela);
+                                        updatedDate = parseDateToISO(dt);
+                                    }
+                                    updatedCount++;
+                                    return buildCleanInstallmentUpdate(t, updatedDate);
+                                }
+                                return t;
+                            });
+                            App.saveData();
+                            App.ui.closeModal();
+                            App.ui.toast(`${updatedCount} parcela${updatedCount !== 1 ? 's' : ''} atualizada${updatedCount !== 1 ? 's' : ''}!`, 'success');
+                            App.refreshAll();
+                            return;
+                        } else {
+                            App.state.transactions[oldIdx] = buildCleanInstallmentUpdate(old, data);
+                            App.saveData();
+                            App.ui.closeModal();
+                            App.ui.toast(`Parcela ${old.parcelaAtual}/${old.parcelas} atualizada!`, 'success');
+                            App.refreshAll();
+                            return;
+                        }
+                    } else {
+                        const updatedTx = {
+                            ...(old || {}),
+                            id, data, valor, tipo, categoria, conta, cardId, descricao,
+                            recorrente: tipo === 'transferencia' ? false : recorrente,
+                            parcelas: old?.parcelas || 1,
+                            parcelaAtual: old?.parcelaAtual || 1
+                        };
+                        if (tipo === 'transferencia') {
+                            updatedTx.contaOrigem = contaOrigem;
+                            updatedTx.contaDestino = contaDestino;
+                        } else {
+                            delete updatedTx.contaOrigem;
+                            delete updatedTx.contaDestino;
+                        }
+                        if (oldIdx !== -1) App.state.transactions[oldIdx] = updatedTx;
+                        else App.state.transactions.push(updatedTx);
+                    }
+                } else if (cardId && tipo === 'saida' && parcelas > 1) {
+                    const groupId = generateId();
+                    const baseVal = Math.floor((valor / parcelas) * 100) / 100;
+                    const lastVal = Math.round((valor - baseVal * (parcelas - 1)) * 100) / 100;
+                    const baseDate = parseDate(data);
+                    for (let i = 0; i < parcelas; i++) {
+                        const dt = addMonthsSafe(baseDate, i);
+                        App.state.transactions.push({
+                            id: generateId(), data: parseDateToISO(dt),
+                            valor: i === parcelas - 1 ? lastVal : baseVal,
+                            tipo, categoria, conta, cardId, descricao,
+                            recorrente: false, parcelas, parcelaAtual: i + 1, installmentGroupId: groupId
+                        });
+                    }
+                } else {
+                    const newTx = {
+                        id, data, valor, tipo, categoria, conta, cardId, descricao,
+                        recorrente: tipo === 'transferencia' ? false : recorrente,
+                        parcelas: 1, parcelaAtual: 1
+                    };
+                    if (tipo === 'transferencia') {
+                        newTx.contaOrigem = contaOrigem;
+                        newTx.contaDestino = contaDestino;
+                    }
+                    App.state.transactions.push(newTx);
+                }
+
+                App.saveData();
+                App.ui.toast(tipo === 'transferencia' ? 'Transferência salva!' : 'Anotação salva!', 'success');
+                App.refreshAll();
+                if (keepOpen && !isEdit) {
+                    const vEl = document.getElementById('txValor');
+                    const descEl = document.getElementById('txDescricao');
+                    const parcEl = document.getElementById('txParcelas');
+                    const hintEl = document.getElementById('modalAutoCatHint');
+                    if (vEl) vEl.value = '';
+                    if (descEl) descEl.value = '';
+                    if (parcEl) parcEl.value = '1';
+                    if (hintEl) hintEl.style.display = 'none';
+                    this._modalCatManuallyChanged = false;
+                    this.updateInstallmentPreview();
+                    if (tipo !== 'transferencia') this.renderModalCategoryChips();
+                    if (vEl) vEl.focus();
+                } else {
+                    App.ui.closeModal();
+                }
+            } finally {
+                this._isSaving = false;
+                if (saveBtn) saveBtn.disabled = false;
+            }
         },
 
         delete(id) {
@@ -2538,7 +3089,7 @@ const App = {
                         ? `<span class="mobile-card-amount text-accent">${formatCurrency(t.valor)}</span>`
                         : (isInvPay
                             ? `<span class="mobile-card-amount text-success">${formatCurrency(t.valor)}</span>`
-                            : `<span class="mobile-card-amount ${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${t.tipo === 'entrada' ? '+' : '-'}${formatCurrency(t.valor)}</span>`);
+                            : `<span class="mobile-card-amount ${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${formatSignedCurrency(t.valor, t.tipo === 'entrada' ? '+' : '-')}</span>`);
 
                     return `<div class="mobile-tx-card">
                         <div class="mobile-card-row-top">
@@ -2580,7 +3131,7 @@ const App = {
                     ? `<span class="font-mono text-accent" style="font-weight:700;">${formatCurrency(t.valor)}</span>`
                     : (isInvPay
                         ? `<span class="font-mono text-success" style="font-weight:700;">${formatCurrency(t.valor)}</span>`
-                        : `<span class="${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${t.tipo === 'entrada' ? '+' : '-'}${formatCurrency(t.valor)}</span>`);
+                        : `<span class="${t.tipo === 'entrada' ? 'amount-positive' : 'amount-negative'}">${formatSignedCurrency(t.valor, t.tipo === 'entrada' ? '+' : '-')}</span>`);
 
                 return `<tr>
                     <td>${formatDateBR(t.data)}</td>
@@ -2674,6 +3225,7 @@ const App = {
         _modalAssetType: 'STOCK',
         _modalOpType: 'BUY',
         _modalFiMode: 'cdi_pct',
+        _editingOpId: null,
 
         getTickers() { return [...new Set(App.state.operations.map(o => o.ticker ? o.ticker.toUpperCase() : '').filter(Boolean))]; },
         getCurrentPrices() {
@@ -2709,14 +3261,13 @@ const App = {
 
             document.getElementById('portfolioMetrics').innerHTML = `
                 <div class="metric-card"><div class="metric-top"><span class="metric-label">Patrimônio Investido</span><div class="metric-icon purple"><i class="fas fa-wallet"></i></div></div><div class="metric-value">${formatCurrency(ag.totalMarket)}</div><div class="metric-change">Aplicado: ${formatCurrency(ag.totalInvested)}</div></div>
-                <div class="metric-card"><div class="metric-top"><span class="metric-label">Lucro / Prejuízo</span><div class="metric-icon ${ag.totalProfit >= 0 ? 'green' : 'red'}"><i class="fas fa-chart-line"></i></div></div><div class="metric-value ${ag.totalProfit >= 0 ? 'amount-positive' : 'amount-negative'}">${ag.totalProfit >= 0 ? '+' : ''}${formatCurrency(ag.totalProfit)}</div><div class="metric-change ${ag.totalReturn >= 0 ? 'positive' : 'negative'}">${ag.totalReturn >= 0 ? '+' : ''}${formatPercent(ag.totalReturn)}</div></div>
+                <div class="metric-card"><div class="metric-top"><span class="metric-label">Lucro / Prejuízo</span><div class="metric-icon ${ag.totalProfit >= 0 ? 'green' : 'red'}"><i class="fas fa-chart-line"></i></div></div><div class="metric-value ${ag.totalProfit >= 0 ? 'amount-positive' : 'amount-negative'}">${formatSignedCurrency(ag.totalProfit)}</div><div class="metric-change ${ag.totalReturn >= 0 ? 'positive' : 'negative'}">${ag.totalReturn >= 0 ? '+' : ''}${formatPercent(ag.totalReturn)}</div></div>
                 <div class="metric-card"><div class="metric-top"><span class="metric-label">Proventos Recebidos</span><div class="metric-icon yellow"><i class="fas fa-hand-holding-dollar"></i></div></div><div class="metric-value amount-positive">${formatCurrency(ag.totalDividends)}</div><div class="metric-change">Yield on Cost: ${formatPercent(ag.yieldOnCost)}</div></div>
                 <div class="metric-card"><div class="metric-top"><span class="metric-label">Ativos em Alta</span><div class="metric-icon blue"><i class="fas fa-trophy"></i></div></div><div class="metric-value">${ag.winners} / ${ag.totalPositions}</div><div class="metric-change">${ag.losers} em baixa</div></div>`;
 
             this.renderClassSummary();
 
             if (this._activeTab === 'carteira') this.renderPortfolio();
-            else if (this._activeTab === 'aporte') this.renderSmartContribution();
             else if (this._activeTab === 'proventos') this.renderDividendsTab();
             else if (this._activeTab === 'historico') this.renderHistory();
             else if (this._activeTab === 'operacoes') this.renderOperations();
@@ -2795,7 +3346,7 @@ const App = {
                 mPort.innerHTML = list.map(p => {
                     const meta = getAssetMeta(p.assetType);
                     const share = (p.marketValue / totalCarteira) * 100;
-                    const qtdInfo = p.isBond && p.bondInfo ? formatFixedIncomeFriendly(p.bondInfo) : `${p.quantity} un · PM ${formatCurrencyPlain(p.avgPrice)}`;
+                    const qtdInfo = p.isBond && p.bondInfo ? formatFixedIncomeFriendly(p.bondInfo) : `${p.quantity} un · PM ${formatCurrency(p.avgPrice)}`;
                     return `<div class="mobile-inv-card">
                         <div class="mobile-card-row-top">
                             <div class="mobile-card-title">${sanitizeInput(p.ticker)} <span class="asset-class-tag" style="background:${meta.bg};color:${meta.color};">${meta.label}</span></div>
@@ -2833,7 +3384,7 @@ const App = {
                     <td>${curCol}</td>
                     <td>${formatCurrency(p.investedValue)}</td>
                     <td><strong>${formatCurrency(p.marketValue)}</strong><span class="pct-share">${formatPercent(share)} da carteira</span></td>
-                    <td><span class="${p.profit >= 0 ? 'amount-positive' : 'amount-negative'}">${p.profit >= 0 ? '+' : ''}${formatCurrency(p.profit)}</span><span class="pct-share ${p.profitPercent >= 0 ? 'text-success' : 'text-danger'}">${p.profitPercent >= 0 ? '+' : ''}${formatPercent(p.profitPercent)}</span></td>
+                    <td><span class="${p.profit >= 0 ? 'amount-positive' : 'amount-negative'}">${formatSignedCurrency(p.profit)}</span><span class="pct-share ${p.profitPercent >= 0 ? 'text-success' : 'text-danger'}">${p.profitPercent >= 0 ? '+' : ''}${formatPercent(p.profitPercent)}</span></td>
                     <td class="text-right" style="white-space:nowrap;">
                         <button class="btn btn-ghost btn-sm" onclick="App.portfolio.openOperationModal({ticker:'${escapeAttr(p.ticker)}',assetType:'${p.assetType}',operationType:'BUY'})" title="Aportar"><i class="fas fa-plus-circle" style="color:var(--success);"></i></button>
                         <button class="btn btn-ghost btn-sm" onclick="App.portfolio.openDividendModal('${escapeAttr(p.ticker)}')" title="Provento"><i class="fas fa-hand-holding-dollar" style="color:var(--warning);"></i></button>
@@ -2841,151 +3392,6 @@ const App = {
                     </td>
                 </tr>`;
             }).join('');
-        },
-
-        /* ---------- APORTE INTELIGENTE (REBALANCEAMENTO POR NOTA 0-10) ---------- */
-        setAssetScore(ticker, val) {
-            const num = Math.max(0, Math.min(10, parseFloat(val) || 0));
-            App.state.assetScores[ticker.toUpperCase()] = num;
-            App.saveData();
-            this.renderSmartContribution();
-        },
-
-        _computeSmartPlan() {
-            const positions = this.getPositions();
-            const aporte = Math.max(0, parseFloat(document.getElementById('smartContributionAmount')?.value) || 0);
-            const currentTotal = positions.reduce((s, p) => s + p.marketValue, 0);
-            const futureTotal = currentTotal + aporte;
-
-            const scored = positions.map(p => {
-                const rawScore = App.state.assetScores[p.ticker];
-                const score = (rawScore !== undefined && !isNaN(rawScore)) ? Math.max(0, Math.min(10, parseFloat(rawScore))) : 5;
-                return { ...p, score };
-            });
-
-            const sumScores = scored.reduce((s, x) => s + x.score, 0);
-            const rows = scored.map(x => {
-                const idealPct = sumScores > 0 ? (x.score / sumScores) * 100 : (scored.length > 0 ? 100 / scored.length : 0);
-                const currentPct = currentTotal > 0 ? (x.marketValue / currentTotal) * 100 : 0;
-                const idealValueAfter = futureTotal * (idealPct / 100);
-                const deficit = Math.max(0, idealValueAfter - x.marketValue);
-                return { ...x, idealPct, currentPct, diffPct: currentPct - idealPct, deficit, suggestedBuy: 0 };
-            });
-
-            const totalDeficit = rows.reduce((s, r) => s + r.deficit, 0);
-            if (aporte > 0) {
-                if (totalDeficit > 0) {
-                    let allocated = 0;
-                    rows.forEach((r, idx) => {
-                        if (idx === rows.length - 1) r.suggestedBuy = Math.max(0, Math.round((aporte - allocated) * 100) / 100);
-                        else {
-                            const part = Math.round(aporte * (r.deficit / totalDeficit) * 100) / 100;
-                            r.suggestedBuy = part;
-                            allocated += part;
-                        }
-                    });
-                } else if (rows.length > 0) {
-                    let allocated = 0;
-                    rows.forEach((r, idx) => {
-                        if (idx === rows.length - 1) r.suggestedBuy = Math.max(0, Math.round((aporte - allocated) * 100) / 100);
-                        else {
-                            const part = Math.round(aporte * (r.idealPct / 100) * 100) / 100;
-                            r.suggestedBuy = part;
-                            allocated += part;
-                        }
-                    });
-                }
-            }
-
-            return { rows, aporte, currentTotal, futureTotal, sumScores };
-        },
-
-        renderSmartContribution() {
-            const { rows, aporte, currentTotal, futureTotal, sumScores } = this._computeSmartPlan();
-            const sumBox = document.getElementById('smartContributionSummary');
-            const tb = document.getElementById('smartContributionBody');
-            if (!tb) return;
-
-            if (rows.length === 0) {
-                if (sumBox) sumBox.innerHTML = '';
-                tb.innerHTML = '<tr><td colspan="7"><div class="empty-state"><p>Adicione ativos na carteira para usar o Aporte Inteligente.</p></div></td></tr>';
-                return;
-            }
-
-            if (sumBox) {
-                sumBox.innerHTML = `
-                    <div class="flex-between" style="background:var(--bg-input);padding:12px 16px;border-radius:var(--radius-md);flex-wrap:wrap;">
-                        <div><span class="text-muted text-xs">CARTEIRA ATUAL</span><br><strong class="font-mono">${formatCurrency(currentTotal)}</strong></div>
-                        <div><span class="text-muted text-xs">NOVO APORTE</span><br><strong class="font-mono text-accent">+${formatCurrency(aporte)}</strong></div>
-                        <div><span class="text-muted text-xs">TOTAL APÓS APORTE</span><br><strong class="font-mono">${formatCurrency(futureTotal)}</strong></div>
-                        <div><span class="text-muted text-xs">SOMA DAS NOTAS</span><br><strong class="font-mono">${sumScores.toFixed(1)} pts</strong></div>
-                    </div>`;
-            }
-
-            const mSmart = document.getElementById('smartContributionMobileList');
-            if (mSmart) {
-                mSmart.innerHTML = rows.map(r => {
-                    const meta = getAssetMeta(r.assetType);
-                    return `<div class="mobile-inv-card">
-                        <div class="mobile-card-row-top">
-                            <div class="mobile-card-title">${sanitizeInput(r.ticker)} <span class="asset-class-tag" style="background:${meta.bg};color:${meta.color};">${meta.label}</span></div>
-                            <div class="mobile-card-amount amount-positive">${r.suggestedBuy > 0 ? '+' + formatCurrency(r.suggestedBuy) : formatCurrency(0)}</div>
-                        </div>
-                        <div class="mobile-card-row-bottom">
-                            <div class="mobile-card-meta">
-                                <span>Ideal ${formatPercent(r.idealPct)} · Atual ${formatPercent(r.currentPct)}</span>
-                            </div>
-                            <div class="mobile-card-actions">
-                                <label style="font-size:0.7rem;color:var(--text-muted);">Nota:</label>
-                                <input type="number" min="0" max="10" step="0.5" class="score-input" inputmode="decimal" style="width:58px;padding:4px 6px;" value="${r.score}" onchange="App.portfolio.setAssetScore('${escapeAttr(r.ticker)}', this.value)">
-                            </div>
-                        </div>
-                    </div>`;
-                }).join('');
-            }
-            tb.innerHTML = rows.map(r => {
-                const meta = getAssetMeta(r.assetType);
-                const statusBadge = r.diffPct < -2
-                    ? `<span class="badge badge-success">Abaixo (${formatPercent(r.diffPct)})</span>`
-                    : (r.diffPct > 2
-                        ? `<span class="badge badge-warning">Acima (+${formatPercent(r.diffPct)})</span>`
-                        : `<span class="badge badge-info">Equilibrado</span>`);
-
-                return `<tr>
-                    <td><strong>${sanitizeInput(r.ticker)}</strong><span class="asset-class-tag" style="background:${meta.bg};color:${meta.color};">${meta.label}</span><span class="pct-share">Saldo: ${formatCurrency(r.marketValue)}</span></td>
-                    <td><input type="number" min="0" max="10" step="0.5" class="score-input" inputmode="decimal" value="${r.score}" onchange="App.portfolio.setAssetScore('${escapeAttr(r.ticker)}', this.value)"></td>
-                    <td><strong class="font-mono">${formatPercent(r.idealPct)}</strong></td>
-                    <td><span class="font-mono">${formatPercent(r.currentPct)}</span></td>
-                    <td>
-                        <div class="alloc-compare-bar">
-                            <div class="alloc-mini-track" title="Atual: ${formatPercent(r.currentPct)}"><div class="alloc-mini-fill" style="width:${Math.min(100, r.currentPct)}%;background:${meta.color};"></div></div>
-                            <div class="alloc-mini-track" title="Ideal: ${formatPercent(r.idealPct)}"><div class="alloc-mini-fill" style="width:${Math.min(100, r.idealPct)}%;background:var(--accent);opacity:0.45;"></div></div>
-                        </div>
-                    </td>
-                    <td>${statusBadge}</td>
-                    <td class="text-right"><strong class="amount-positive">${r.suggestedBuy > 0 ? '+' + formatCurrency(r.suggestedBuy) : formatCurrency(0)}</strong></td>
-                </tr>`;
-            }).join('');
-        },
-
-        applySmartContribution() {
-            const { rows } = this._computeSmartPlan();
-            const toBuy = rows.filter(r => r.suggestedBuy >= 0.01);
-            if (toBuy.length === 0) { App.ui.toast('Informe um valor de aporte maior que zero.', 'warning'); return; }
-            const today = getTodayISO();
-            toBuy.forEach(r => {
-                const unitPrice = r.currentPrice > 0 ? r.currentPrice : (r.avgPrice > 0 ? r.avgPrice : 1);
-                const qty = Math.round((r.suggestedBuy / unitPrice) * 10000) / 10000;
-                App.state.operations.push({
-                    id: generateId(), ticker: r.ticker, assetType: r.assetType, operationType: 'BUY',
-                    date: today, quantity: qty, unitPrice, fees: 0, taxes: 0, notes: 'Aporte Inteligente',
-                    fixedIncome: r.isBond ? r.bondInfo : undefined
-                });
-            });
-            App.saveData();
-            SnapshotService.takeSnapshot();
-            App.ui.toast(`Aporte aplicado em ${toBuy.length} ativo${toBuy.length !== 1 ? 's' : ''}!`, 'success');
-            this.switchTab('carteira');
         },
 
         /* ---------- PROVENTOS & META DE RENDA PASSIVA ---------- */
@@ -3024,16 +3430,38 @@ const App = {
             App.charts.renderDividendsMonthly();
 
             const tb = document.getElementById('dividendsTableBody');
+            const mDivs = document.getElementById('dividendsMobileCards');
             if (divs.length === 0) {
                 tb.innerHTML = '<tr><td colspan="5"><div class="empty-state"><i class="fas fa-coins"></i><p>Nenhum provento registrado.</p></div></td></tr>';
+                if (mDivs) mDivs.innerHTML = '<div class="empty-state"><i class="fas fa-coins"></i><p>Nenhum provento registrado.</p></div>';
                 return;
+            }
+            if (mDivs) {
+                mDivs.innerHTML = divs.map(d => `<div class="mobile-inv-card">
+                    <div class="mobile-card-row-top">
+                        <div class="mobile-card-title">${sanitizeInput(d.ticker)} <span class="badge badge-info">Provento</span></div>
+                        <div class="mobile-card-amount amount-positive">${formatSignedCurrency(d.value, '+')}</div>
+                    </div>
+                    <div class="mobile-card-row-bottom">
+                        <div class="mobile-card-meta">
+                            <span>${sanitizeInput(d.notes || d.type || 'Provento')} · ${formatDateBR(d.date)}</span>
+                        </div>
+                        <div class="mobile-card-actions">
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="App.portfolio.editDividend('${d.id}')" title="Editar provento"><i class="fas fa-edit"></i></button>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteDividend('${d.id}')" title="Excluir provento"><i class="fas fa-trash"></i></button>
+                        </div>
+                    </div>
+                </div>`).join('');
             }
             tb.innerHTML = divs.map(d => `<tr>
                 <td>${formatDateBR(d.date)}</td>
                 <td><strong>${sanitizeInput(d.ticker)}</strong></td>
-                <td>${sanitizeInput(d.notes || 'Provento')}</td>
-                <td class="text-right amount-positive">+${formatCurrency(d.value)}</td>
-                <td><button class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteDividend('${d.id}')" title="Excluir"><i class="fas fa-trash"></i></button></td>
+                <td>${sanitizeInput(d.notes || d.type || 'Provento')}</td>
+                <td class="text-right amount-positive">${formatSignedCurrency(d.value, '+')}</td>
+                <td style="white-space:nowrap;">
+                    <button class="btn btn-ghost btn-sm" onclick="App.portfolio.editDividend('${d.id}')" title="Editar"><i class="fas fa-edit"></i></button>
+                    <button class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteDividend('${d.id}')" title="Excluir"><i class="fas fa-trash"></i></button>
+                </td>
             </tr>`).join('');
         },
 
@@ -3055,18 +3483,302 @@ const App = {
             };
         },
 
+        _benchPeriod: '1A',
+        _benchMode: 'pct',
+        _benchVisible: { portfolio: true, selic: true, ipca: true, ibov: true },
+
+        setBenchmarkPeriod(period) {
+            this._benchPeriod = period;
+            document.querySelectorAll('#benchmarkPeriodPills .chip-btn').forEach(b => {
+                b.classList.toggle('active', b.getAttribute('data-period') === period);
+            });
+            this.renderHistory();
+        },
+
+        setBenchmarkMode(mode) {
+            this._benchMode = mode;
+            document.querySelectorAll('#benchmarkModeToggle .seg-btn').forEach(b => {
+                b.classList.toggle('active', b.getAttribute('data-mode') === mode);
+            });
+            this.renderHistory();
+        },
+
+        toggleBenchmarkSeries(key) {
+            this._benchVisible[key] = !this._benchVisible[key];
+            const btn = document.querySelector(`#benchmarkSeriesToggles .bench-toggle[data-series="${key}"]`);
+            if (btn) btn.classList.toggle('active', !!this._benchVisible[key]);
+            this.renderHistory();
+        },
+
+        async refreshBenchmarks() {
+            const btn = document.getElementById('btnRefreshBenchmarks');
+            if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Atualizando'; }
+            try {
+                await BenchmarkService.ensureLoaded(true);
+                App.ui.toast('Benchmarks (Selic, IPCA e Ibovespa) atualizados!', 'success');
+                this.renderHistory();
+            } catch (e) {
+                App.ui.toast('Não foi possível atualizar benchmarks agora.', 'warning');
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-sync"></i> Atualizar'; }
+            }
+        },
+
+        _buildMonthlyPortfolioTimeline() {
+            const now = new Date();
+            const curYM = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+            const ops = [...(App.state.operations || [])].filter(o => o.date).sort((a, b) => a.date.localeCompare(b.date));
+            const snaps = [...(App.state.dailySnapshots || [])].filter(s => s.date).sort((a, b) => a.date.localeCompare(b.date));
+
+            const dates = [...ops.map(o => o.date), ...snaps.map(s => s.date)].sort();
+            if (dates.length === 0) return [];
+
+            let startYM = dates[0].substring(0, 7);
+            const nowY = now.getFullYear();
+            if (this._benchPeriod === '3M') startYM = shiftYearMonth(curYM, -2);
+            else if (this._benchPeriod === '6M') startYM = shiftYearMonth(curYM, -5);
+            else if (this._benchPeriod === '1A') startYM = shiftYearMonth(curYM, -11);
+            else if (this._benchPeriod === 'YTD') startYM = `${nowY}-01`;
+
+            const earliestYM = dates[0].substring(0, 7);
+            if (startYM < earliestYM) startYM = earliestYM;
+
+            const months = [];
+            let cursor = startYM;
+            let guard = 0;
+            while (cursor <= curYM && guard < 120) {
+                months.push(cursor);
+                cursor = shiftYearMonth(cursor, 1);
+                guard++;
+            }
+            if (months.length === 1) {
+                const prevYM = shiftYearMonth(months[0], -1);
+                months.unshift(prevYM);
+            }
+
+            const snapByYM = {};
+            snaps.forEach(s => { snapByYM[s.date.substring(0, 7)] = s; });
+
+            const positionsNow = PositionEngine.calculatePositions(App.state.operations, App.portfolio.getCurrentPrices());
+            const agNow = PositionEngine.calculateAggregates(positionsNow);
+            const curEquity = Math.round((agNow.totalMarket + agNow.totalDividends) * 100) / 100;
+            const curInvested = Math.round((agNow.totalInvested || 0) * 100) / 100;
+
+            let lastEquity = 0;
+            return months.map(ym => {
+                let netContribCum = 0;
+                let monthFlow = 0;
+                ops.forEach(o => {
+                    const oYM = o.date.substring(0, 7);
+                    if (oYM > ym) return;
+                    const amt = o.operationType === 'BUY'
+                        ? ((parseFloat(o.quantity) || 0) * (parseFloat(o.unitPrice) || 0) + (parseFloat(o.fees) || 0) + (parseFloat(o.taxes) || 0))
+                        : o.operationType === 'SELL'
+                            ? -((parseFloat(o.quantity) || 0) * (parseFloat(o.unitPrice) || 0))
+                            : 0;
+                    netContribCum += amt;
+                    if (oYM === ym) monthFlow += amt;
+                });
+                netContribCum = Math.max(0, Math.round(netContribCum * 100) / 100);
+
+                let equity;
+                if (ym === curYM) {
+                    equity = curEquity;
+                } else if (snapByYM[ym]) {
+                    equity = snapByYM[ym].equity;
+                } else if (netContribCum > 0) {
+                    equity = Math.max(lastEquity + monthFlow, netContribCum);
+                } else {
+                    equity = lastEquity;
+                }
+                lastEquity = equity;
+                const invested = (ym === curYM && curInvested > 0) ? curInvested : (snapByYM[ym]?.invested || netContribCum);
+                const retPct = invested > 0 ? ((equity - invested) / invested) * 100 : 0;
+                return { ym, equity, invested, monthFlow, retPct: Math.round(retPct * 100) / 100 };
+            });
+        },
+
         renderHistory() {
+            BenchmarkService.init();
+            if (!BenchmarkService._isFresh() && navigator.onLine && !BenchmarkService._isLoading) {
+                BenchmarkService.ensureLoaded(false).then(() => {
+                    if (App.state.currentScreen === 'investments') this.renderHistory();
+                });
+            }
+
             const hist = SnapshotService.getHistory(365);
+            const timeline = this._buildMonthlyPortfolioTimeline();
             App.charts.destroy('history');
-            const canvas = toggleChartEmpty('chartHistory', hist.length === 0, 'Sem snapshots');
-            if (canvas) {
+
+            const statusEl = document.getElementById('benchmarkStatus');
+            if (statusEl) {
+                const ts = BenchmarkService._cache?.fetchedAt;
+                const src = BenchmarkService._cache?.ibovSource || '^BVSP';
+                statusEl.textContent = ts
+                    ? `Selic & IPCA (Banco Central) · Ibovespa (${src}) · Atualizado em ${new Date(ts).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`
+                    : 'Compare sua carteira com Selic, Inflação (IPCA) e Ibovespa';
+            }
+
+            const summaryEl = document.getElementById('benchmarkSummaryCards');
+            const canvas = toggleChartEmpty('chartHistory', timeline.length === 0, 'Adicione lançamentos na carteira para ver a evolução comparada');
+
+            if (canvas && timeline.length > 0) {
+                const months = timeline.map(t => t.ym);
+                const labels = months.map(ym => formatYearMonthLabel(ym));
+                const factors = BenchmarkService.getCumulativeFactors(months);
+                const isPct = this._benchMode === 'pct';
+
+                const baseRet = timeline[0].retPct;
+                const portfolioPctSeries = timeline.map((t, i) => {
+                    if (i === 0) return 0;
+                    if (timeline[0].invested > 0) {
+                        return Math.round((((1 + t.retPct / 100) / (1 + baseRet / 100)) - 1) * 10000) / 100;
+                    }
+                    return t.retPct;
+                });
+                const selicPctSeries = factors.selic.map(f => Math.round((f - 1) * 10000) / 100);
+                const ipcaPctSeries = factors.ipca.map(f => Math.round((f - 1) * 10000) / 100);
+                const ibovPctSeries = factors.ibov.map(f => f !== null ? Math.round((f - 1) * 10000) / 100 : null);
+
+                const simulateBRL = (factorArr) => {
+                    let bal = timeline[0].equity || timeline[0].invested || 0;
+                    return timeline.map((t, i) => {
+                        if (i === 0) return Math.round(bal * 100) / 100;
+                        const prevF = factorArr[i - 1];
+                        const curF = factorArr[i];
+                        if (prevF && curF && prevF > 0) bal = bal * (curF / prevF);
+                        bal = Math.max(0, bal + (t.monthFlow || 0));
+                        return Math.round(bal * 100) / 100;
+                    });
+                };
+
+                const portfolioBRL = timeline.map(t => t.equity);
+                const selicBRL = factors.hasSelic ? simulateBRL(factors.selic) : [];
+                const ipcaBRL = factors.hasIpca ? simulateBRL(factors.ipca) : [];
+                const ibovBRL = factors.hasIbov ? simulateBRL(factors.ibov) : [];
+
+                const lastIdx = timeline.length - 1;
+                const pRet = portfolioPctSeries[lastIdx] || 0;
+                const sRet = factors.hasSelic ? (selicPctSeries[lastIdx] || 0) : null;
+                const iRet = factors.hasIpca ? (ipcaPctSeries[lastIdx] || 0) : null;
+                const bRet = (factors.hasIbov && ibovPctSeries[lastIdx] !== null) ? ibovPctSeries[lastIdx] : null;
+                const realGain = iRet !== null ? Math.round((((1 + pRet / 100) / (1 + iRet / 100)) - 1) * 10000) / 100 : null;
+                const fmtPP = (v) => v === null ? '—' : `${v >= 0 ? '+' : ''}${formatPercent(v)}`;
+
+                if (summaryEl) {
+                    summaryEl.innerHTML = `
+                        <div class="bench-kpi-card">
+                            <div class="bench-kpi-label">Minha Carteira</div>
+                            <div class="bench-kpi-value ${pRet >= 0 ? 'amount-positive' : 'amount-negative'}">${fmtPP(pRet)}</div>
+                            <div class="bench-kpi-sub">Patrimônio: ${formatCurrency(portfolioBRL[lastIdx])}</div>
+                        </div>
+                        <div class="bench-kpi-card">
+                            <div class="bench-kpi-label">Ganho Real (vs IPCA)</div>
+                            <div class="bench-kpi-value ${realGain === null ? '' : (realGain >= 0 ? 'amount-positive' : 'amount-negative')}">${fmtPP(realGain)}</div>
+                            <div class="bench-kpi-sub">IPCA no período: ${fmtPP(iRet)}</div>
+                        </div>
+                        <div class="bench-kpi-card">
+                            <div class="bench-kpi-label">vs. Selic</div>
+                            <div class="bench-kpi-value ${sRet === null ? '' : ((pRet - sRet) >= 0 ? 'amount-positive' : 'amount-negative')}">${sRet === null ? '—' : `${(pRet - sRet) >= 0 ? '+' : ''}${formatPercent(pRet - sRet)}`}</div>
+                            <div class="bench-kpi-sub">Selic no período: ${fmtPP(sRet)}</div>
+                        </div>
+                        <div class="bench-kpi-card">
+                            <div class="bench-kpi-label">vs. Ibovespa</div>
+                            <div class="bench-kpi-value ${bRet === null ? '' : ((pRet - bRet) >= 0 ? 'amount-positive' : 'amount-negative')}">${bRet === null ? '—' : `${(pRet - bRet) >= 0 ? '+' : ''}${formatPercent(pRet - bRet)}`}</div>
+                            <div class="bench-kpi-sub">Ibov no período: ${fmtPP(bRet)}</div>
+                        </div>`;
+                }
+
+                const datasets = [];
+                if (this._benchVisible.portfolio) {
+                    datasets.push({
+                        label: 'Minha Carteira',
+                        data: isPct ? portfolioPctSeries : portfolioBRL,
+                        borderColor: '#6c5ce7',
+                        backgroundColor: 'rgba(108,92,231,0.12)',
+                        fill: true,
+                        tension: 0.3,
+                        borderWidth: 2.5,
+                        pointRadius: 2.5
+                    });
+                }
+                if (this._benchVisible.selic && factors.hasSelic) {
+                    datasets.push({
+                        label: 'Selic',
+                        data: isPct ? selicPctSeries : selicBRL,
+                        borderColor: '#00b894',
+                        backgroundColor: 'transparent',
+                        fill: false,
+                        tension: 0.25,
+                        borderWidth: 2,
+                        borderDash: [5, 4],
+                        pointRadius: 1.5
+                    });
+                }
+                if (this._benchVisible.ipca && factors.hasIpca) {
+                    datasets.push({
+                        label: 'IPCA (Inflação)',
+                        data: isPct ? ipcaPctSeries : ipcaBRL,
+                        borderColor: '#e17055',
+                        backgroundColor: 'transparent',
+                        fill: false,
+                        tension: 0.25,
+                        borderWidth: 2,
+                        borderDash: [3, 3],
+                        pointRadius: 1.5
+                    });
+                }
+                if (this._benchVisible.ibov && factors.hasIbov) {
+                    datasets.push({
+                        label: 'Ibovespa',
+                        data: isPct ? ibovPctSeries : ibovBRL,
+                        borderColor: '#0984e3',
+                        backgroundColor: 'transparent',
+                        fill: false,
+                        tension: 0.25,
+                        borderWidth: 2,
+                        pointRadius: 1.5
+                    });
+                }
+
                 const c = App.charts._axisColors();
                 App.charts.instances.history = new Chart(canvas.getContext('2d'), {
                     type: 'line',
-                    data: { labels: hist.map(h => formatDateBR(h.date)), datasets: [{ label: 'Patrimônio (R$)', data: hist.map(h => h.equity), borderColor: '#6c5ce7', backgroundColor: 'rgba(108,92,231,0.12)', fill: true, tension: 0.3, pointRadius: 2 }] },
-                    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { ticks: { color: c.text, callback: v => formatCurrencyCompact(v) }, grid: { color: c.grid } }, x: { ticks: { color: c.text, maxTicksLimit: 8 }, grid: { display: false } } } }
+                    data: { labels, datasets },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        interaction: { mode: 'index', intersect: false },
+                        plugins: {
+                            legend: { display: false },
+                            tooltip: {
+                                ...App.charts._tooltipConfig(),
+                                callbacks: {
+                                    label: (ctx) => {
+                                        const v = ctx.parsed.y;
+                                        if (v === null || v === undefined) return `${ctx.dataset.label}: —`;
+                                        if (isPct) return `${ctx.dataset.label}: ${v >= 0 ? '+' : ''}${formatPercent(v)}`;
+                                        return `${ctx.dataset.label}: ${isPrivacyMode() ? 'R$ ***,**' : formatCurrencyPlain(v)}`;
+                                    }
+                                }
+                            }
+                        },
+                        scales: {
+                            y: {
+                                ticks: {
+                                    color: c.text,
+                                    callback: v => isPct ? `${v >= 0 ? '+' : ''}${v}%` : (isPrivacyMode() ? 'R$ ***' : formatCurrencyCompact(v))
+                                },
+                                grid: { color: c.grid }
+                            },
+                            x: { ticks: { color: c.text, maxTicksLimit: 10 }, grid: { display: false } }
+                        }
+                    }
                 });
+            } else if (summaryEl) {
+                summaryEl.innerHTML = '';
             }
+
             const mRet = SnapshotService.getMonthlyReturns(), mKeys = Object.keys(mRet).sort().reverse();
             document.getElementById('monthlyReturns').innerHTML = mKeys.length ? mKeys.map(m => `<div class="flex-between" style="padding:5px 0;border-bottom:1px solid var(--border-light);font-size:var(--font-size-xs);"><span>${m}</span><strong class="${mRet[m] >= 0 ? 'amount-positive' : 'amount-negative'}">${mRet[m] >= 0 ? '+' : ''}${formatPercent(mRet[m])}</strong></div>`).join('') : '<p class="text-muted text-xs">Sem dados</p>';
             const aRet = SnapshotService.getAnnualReturns(), aKeys = Object.keys(aRet).sort().reverse();
@@ -3098,7 +3810,8 @@ const App = {
                                 <span>${am.label} · ${op.quantity ? op.quantity + ' un' : 'Provento'} · ${formatDateBR(op.date)}</span>
                             </div>
                             <div class="mobile-card-actions">
-                                <button type="button" class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteOperation('${op.id}')" title="Excluir"><i class="fas fa-trash"></i></button>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="App.portfolio.editOperation('${op.id}')" title="Editar lançamento"><i class="fas fa-edit"></i></button>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteOperation('${op.id}')" title="Excluir lançamento"><i class="fas fa-trash"></i></button>
                             </div>
                         </div>
                     </div>`;
@@ -3107,11 +3820,22 @@ const App = {
             tb.innerHTML = ops.map(op => {
                 const om = getOperationMeta(op.operationType), am = getAssetMeta(op.assetType);
                 const tot = op.operationType === 'DIVIDEND' ? (op.value || 0) : ((op.quantity || 0) * (op.unitPrice || 0) + (op.fees || 0) + (op.taxes || 0));
-                return `<tr><td>${formatDateBR(op.date)}</td><td><strong>${sanitizeInput(op.ticker)}</strong></td><td><span class="asset-class-tag" style="background:${am.bg};color:${am.color};">${am.label}</span></td><td><span class="badge ${om.badge}">${om.label}</span></td><td>${op.quantity || '—'}</td><td>${op.unitPrice ? formatCurrency(op.unitPrice) : '—'}</td><td><strong>${formatCurrency(tot)}</strong></td><td><button class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteOperation('${op.id}')"><i class="fas fa-trash"></i></button></td></tr>`;
+                return `<tr><td>${formatDateBR(op.date)}</td><td><strong>${sanitizeInput(op.ticker)}</strong></td><td><span class="asset-class-tag" style="background:${am.bg};color:${am.color};">${am.label}</span></td><td><span class="badge ${om.badge}">${om.label}</span></td><td>${op.quantity || '—'}</td><td>${op.unitPrice ? formatCurrency(op.unitPrice) : '—'}</td><td><strong>${formatCurrency(tot)}</strong></td><td style="white-space:nowrap;"><button class="btn btn-ghost btn-sm" onclick="App.portfolio.editOperation('${op.id}')" title="Editar lançamento"><i class="fas fa-edit"></i></button><button class="btn btn-ghost btn-sm" onclick="App.portfolio.deleteOperation('${op.id}')" title="Excluir lançamento"><i class="fas fa-trash"></i></button></td></tr>`;
             }).join('');
         },
 
-        openOperationModal(defaults = {}) {
+        editOperation(id) {
+            const op = App.state.operations.find(o => o.id === id);
+            if (!op) return;
+            if (op.operationType === 'DIVIDEND') {
+                this.openDividendModal(op.ticker, op);
+                return;
+            }
+            this.openOperationModal(op, true);
+        },
+
+        openOperationModal(defaults = {}, isEdit = false) {
+            this._editingOpId = isEdit ? (defaults.id || null) : null;
             this._modalAssetType = ASSET_TYPES.includes(defaults.assetType) ? defaults.assetType : 'STOCK';
             this._modalOpType = defaults.operationType || 'BUY';
             const fi = defaults.fixedIncome || {};
@@ -3119,6 +3843,8 @@ const App = {
             this._modalFiMode = fiParsed.mode;
             const meta = getAssetMeta(this._modalAssetType);
             const cachedPrice = defaults.ticker ? MarketService.getCachedPrice(defaults.ticker) : '';
+            const priceVal = (defaults.unitPrice !== undefined && defaults.unitPrice !== null && defaults.unitPrice !== '') ? defaults.unitPrice : (cachedPrice || '');
+            const hasAdvanced = isEdit && ((defaults.fees || 0) > 0 || (defaults.taxes || 0) > 0 || !!(defaults.notes && defaults.notes.trim()));
 
             const body = `
                 <div class="form-group">
@@ -3184,7 +3910,7 @@ const App = {
                     </div>
                     <div class="form-group">
                         <label class="form-label" id="opPriceLabel">${this._modalAssetType === 'BOND' ? 'Valor Aplicado (R$) *' : 'Preço Unitário (R$) *'}</label>
-                        <input type="number" step="0.01" min="0" class="form-input" id="opPrice" inputmode="decimal" value="${defaults.unitPrice || cachedPrice || ''}" placeholder="0,00" oninput="App.portfolio.updateOpTotalPreview()">
+                        <input type="number" step="0.01" min="0" class="form-input" id="opPrice" inputmode="decimal" value="${priceVal}" placeholder="0,00" oninput="App.portfolio.updateOpTotalPreview()">
                     </div>
                     <div class="form-group">
                         <label class="form-label">Data *</label>
@@ -3199,7 +3925,7 @@ const App = {
                     <span style="font-size:var(--font-size-xs);font-weight:700;color:var(--text-secondary);text-transform:uppercase;">Total da Operação</span>
                     <span class="op-total-value secret-money" id="opTotalPreview">R$ 0,00</span>
                 </div>
-                <details class="advanced-details">
+                <details class="advanced-details" ${hasAdvanced ? 'open' : ''}>
                     <summary><i class="fas fa-sliders"></i> Taxas, corretagem e observações (opcional)</summary>
                     <div class="form-row">
                         <div class="form-group"><label class="form-label">Corretagem / Taxas (R$)</label><input type="number" step="0.01" min="0" class="form-input" id="opFees" inputmode="decimal" value="${defaults.fees || 0}" oninput="App.portfolio.updateOpTotalPreview()"></div>
@@ -3208,7 +3934,7 @@ const App = {
                     <div class="form-group" style="margin-bottom:0;"><label class="form-label">Observações</label><input type="text" class="form-input" id="opNotes" value="${escapeAttr(defaults.notes || '')}" placeholder="Ex: Corretora, estratégia..."></div>
                 </details>`;
 
-            App.ui.openModal('Novo Lançamento de Investimento', body, `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button><button class="btn btn-primary" id="btnSaveOp">Salvar Lançamento</button>`, 'lg');
+            App.ui.openModal(isEdit ? 'Editar Lançamento de Investimento' : 'Novo Lançamento de Investimento', body, `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button><button class="btn btn-primary" id="btnSaveOp">${isEdit ? 'Salvar Alterações' : 'Salvar Lançamento'}</button>`, 'lg');
             this.renderPopularTickerChips();
             this.updateFiRateLabel();
             this.updateOpTotalPreview();
@@ -3293,7 +4019,7 @@ const App = {
             if (price > 0) {
                 const prcInp = document.getElementById('opPrice');
                 if (prcInp) { prcInp.value = price; this.updateOpTotalPreview(); }
-                App.ui.toast(`Cotação de ${raw}: ${formatCurrencyPlain(price)}`, 'success');
+                App.ui.toast(`Cotação de ${raw}: ${formatCurrencyPlain(price, true)}`, 'success');
             } else {
                 App.ui.toast(`Cotação de ${raw} não encontrada online. Digite o preço manualmente.`, 'info');
             }
@@ -3306,10 +4032,12 @@ const App = {
             const prc = parseFloat(document.getElementById('opPrice')?.value) || 0;
             const fees = parseFloat(document.getElementById('opFees')?.value) || 0;
             const taxes = parseFloat(document.getElementById('opTaxes')?.value) || 0;
-            el.textContent = formatCurrencyPlain(qty * prc + fees + taxes);
+            el.textContent = isPrivacyMode() ? 'R$ ***,**' : formatCurrencyPlain(qty * prc + fees + taxes);
         },
 
+        _isSavingOp: false,
         async saveOperation() {
+            if (this._isSavingOp) return;
             const ticker = sanitizeInput(document.getElementById('opTicker').value).toUpperCase();
             const assetType = this._modalAssetType;
             const operationType = document.getElementById('opType').value;
@@ -3323,38 +4051,79 @@ const App = {
             if (!ticker || !date || isNaN(quantity) || quantity <= 0) { App.ui.toast('Preencha o ativo, quantidade e data.', 'error'); return; }
             if ((operationType === 'BUY' || operationType === 'SELL') && unitPrice <= 0) { App.ui.toast('Informe o preço unitário / valor aplicado.', 'error'); return; }
 
-            let fixedIncome = undefined;
-            if (assetType === 'BOND') {
-                const mode = document.getElementById('opFiMode')?.value || 'cdi_pct';
-                const rate = document.getElementById('opFiRate')?.value ?? 100;
-                const maturityDate = document.getElementById('opFiMaturity')?.value || '';
-                fixedIncome = buildFixedIncomeFromMode(mode, rate, maturityDate, '252');
-            }
+            const saveBtn = document.getElementById('btnSaveOp');
+            this._isSavingOp = true;
+            if (saveBtn) saveBtn.disabled = true;
+            try {
+                let fixedIncome = undefined;
+                if (assetType === 'BOND') {
+                    const mode = document.getElementById('opFiMode')?.value || 'cdi_pct';
+                    const rate = document.getElementById('opFiRate')?.value ?? 100;
+                    const maturityDate = document.getElementById('opFiMaturity')?.value || '';
+                    fixedIncome = buildFixedIncomeFromMode(mode, rate, maturityDate, '252');
+                }
 
-            App.state.operations.push({ id: generateId(), ticker, assetType, operationType, date, quantity, unitPrice, fees, taxes, notes, fixedIncome });
+                const isEditing = !!this._editingOpId;
+                const opPayload = {
+                    id: this._editingOpId || generateId(),
+                    ticker, assetType, operationType, date, quantity, unitPrice, fees, taxes, notes, fixedIncome
+                };
 
-            if (assetType !== 'BOND' && unitPrice > 0 && !MarketService.getCachedPrice(ticker)) {
-                MarketService._cache[ticker] = { price: unitPrice, timestamp: Date.now() };
-                App.state.marketCache = MarketService._cache;
-            }
+                if (isEditing) {
+                    const idx = App.state.operations.findIndex(o => o.id === this._editingOpId);
+                    if (idx !== -1) App.state.operations[idx] = { ...App.state.operations[idx], ...opPayload };
+                    else App.state.operations.push(opPayload);
+                    this._editingOpId = null;
+                } else {
+                    App.state.operations.push(opPayload);
+                }
 
-            App.saveData();
-            App.ui.closeModal();
-            SnapshotService.takeSnapshot();
-            App.ui.toast('Lançamento salvo!', 'success');
-            this.refresh();
+                if (assetType !== 'BOND' && unitPrice > 0 && !MarketService.getCachedPrice(ticker)) {
+                    MarketService._cache[ticker] = { price: unitPrice, timestamp: Date.now() };
+                    App.state.marketCache = MarketService._cache;
+                }
 
-            if (assetType === 'BOND' && fixedIncome && fixedIncome.indexer !== 'FIXO') {
-                IndexerService.getAccumulatedFactor(fixedIncome.indexer, date, getTodayISO(), fixedIncome, true).then(() => { SnapshotService.takeSnapshot(); App.refreshAll(); });
-            } else if (assetType !== 'BOND' && navigator.onLine) {
-                MarketService.fetchPrice(ticker, true).then(p => { if (p > 0) { SnapshotService.takeSnapshot(); App.refreshAll(); } });
+                App.saveData();
+                App.ui.closeModal();
+                SnapshotService.takeSnapshot();
+                App.ui.toast(isEditing ? 'Lançamento atualizado!' : 'Lançamento salvo!', 'success');
+                this.refresh();
+
+                if (assetType === 'BOND' && fixedIncome && fixedIncome.indexer !== 'FIXO') {
+                    IndexerService.getAccumulatedFactor(fixedIncome.indexer, date, getTodayISO(), fixedIncome, true).then(() => { SnapshotService.takeSnapshot(); App.refreshAll(); });
+                } else if (assetType !== 'BOND' && navigator.onLine) {
+                    MarketService.fetchPrice(ticker, true).then(p => { if (p > 0) { SnapshotService.takeSnapshot(); App.refreshAll(); } });
+                }
+            } finally {
+                this._isSavingOp = false;
+                if (saveBtn) saveBtn.disabled = false;
             }
         },
 
         deleteOperation(id) {
             App.ui.confirm('Excluir este lançamento?', () => {
                 const op = App.state.operations.find(o => o.id === id);
-                if (op && op.dividendId) App.state.dividends = App.state.dividends.filter(d => d.id !== op.dividendId);
+                if (op && op.operationType === 'DIVIDEND') {
+                    let removedById = false;
+                    if (op.dividendId) {
+                        const before = App.state.dividends.length;
+                        App.state.dividends = App.state.dividends.filter(d => d.id !== op.dividendId);
+                        removedById = App.state.dividends.length < before;
+                    }
+                    if (!removedById) {
+                        const opTk = String(op.ticker || '').trim().toUpperCase();
+                        const opDt = String(op.date || '').trim();
+                        const opVal = Math.round((parseFloat(op.value) || 0) * 100) / 100;
+                        const fallbackIdx = App.state.dividends.findIndex(d =>
+                            String(d.ticker || '').trim().toUpperCase() === opTk &&
+                            String(d.date || '').trim() === opDt &&
+                            Math.round((parseFloat(d.value) || 0) * 100) / 100 === opVal
+                        );
+                        if (fallbackIdx !== -1) App.state.dividends.splice(fallbackIdx, 1);
+                    }
+                } else if (op && op.dividendId) {
+                    App.state.dividends = App.state.dividends.filter(d => d.id !== op.dividendId);
+                }
                 App.state.operations = App.state.operations.filter(o => o.id !== id);
                 App.saveData();
                 SnapshotService.takeSnapshot();
@@ -3363,44 +4132,145 @@ const App = {
             });
         },
 
-        openDividendModal(preTicker = '') {
+        editDividend(divId) {
+            const div = App.state.dividends.find(d => d.id === divId);
+            let op = App.state.operations.find(o => o.operationType === 'DIVIDEND' && o.dividendId === divId);
+            if (!op && div) {
+                const dTk = String(div.ticker || '').trim().toUpperCase();
+                const dDt = String(div.date || '').trim();
+                const dVal = Math.round((parseFloat(div.value) || 0) * 100) / 100;
+                op = App.state.operations.find(o =>
+                    o.operationType === 'DIVIDEND' &&
+                    String(o.ticker || '').trim().toUpperCase() === dTk &&
+                    String(o.date || '').trim() === dDt &&
+                    Math.round((parseFloat(o.value) || 0) * 100) / 100 === dVal
+                );
+                if (op && !op.dividendId) op.dividendId = divId;
+            }
+            if (op) {
+                this.openDividendModal(op.ticker, op);
+                return;
+            }
+            if (div) {
+                const match = App.state.operations.find(o => o.ticker && o.ticker.toUpperCase() === String(div.ticker || '').toUpperCase() && o.operationType !== 'DIVIDEND');
+                const compatOp = {
+                    id: null,
+                    dividendId: div.id,
+                    ticker: div.ticker,
+                    assetType: match ? match.assetType : 'STOCK',
+                    operationType: 'DIVIDEND',
+                    date: div.date,
+                    value: div.value,
+                    notes: div.notes || div.type || 'Provento'
+                };
+                this.openDividendModal(div.ticker, compatOp);
+            }
+        },
+
+        openDividendModal(preTicker = '', editOp = null) {
+            const isEdit = !!editOp;
             const tickers = this.getTickers();
+            const initTicker = isEdit ? (editOp.ticker || '') : preTicker;
+            const initValue = isEdit ? (editOp.value || '') : '';
+            const initDate = isEdit ? (editOp.date || getTodayISO()) : getTodayISO();
+            const initNotes = isEdit ? (editOp.notes || '') : '';
             const body = `
                 <div class="form-row">
                     <div class="form-group">
                         <label class="form-label">Ativo *</label>
-                        <input type="text" list="dividendTickerList" class="form-input" id="divTicker" value="${escapeAttr(preTicker)}" placeholder="Ex: MXRF11, PETR4" style="text-transform:uppercase;">
+                        <input type="text" list="dividendTickerList" class="form-input" id="divTicker" value="${escapeAttr(initTicker)}" placeholder="Ex: MXRF11, PETR4" style="text-transform:uppercase;">
                         <datalist id="dividendTickerList">${tickers.map(t => `<option value="${t}">`).join('')}</datalist>
                     </div>
-                    <div class="form-group"><label class="form-label">Valor Recebido (R$) *</label><input type="number" step="0.01" min="0.01" class="form-input quick-input-money" id="divValue" inputmode="decimal" placeholder="0,00"></div>
+                    <div class="form-group"><label class="form-label">Valor Recebido (R$) *</label><input type="number" step="0.01" min="0.01" class="form-input quick-input-money" id="divValue" inputmode="decimal" value="${initValue}" placeholder="0,00"></div>
                 </div>
                 <div class="form-row">
-                    <div class="form-group"><label class="form-label">Data *</label><input type="date" class="form-input" id="divDate" value="${getTodayISO()}"></div>
-                    <div class="form-group"><label class="form-label">Tipo / Observação</label><input type="text" class="form-input" id="divNotes" placeholder="Ex: Rendimento FII, Dividendo, JCP"></div>
+                    <div class="form-group"><label class="form-label">Data *</label><input type="date" class="form-input" id="divDate" value="${initDate}"></div>
+                    <div class="form-group"><label class="form-label">Tipo / Observação</label><input type="text" class="form-input" id="divNotes" value="${escapeAttr(initNotes)}" placeholder="Ex: Rendimento FII, Dividendo, JCP"></div>
                 </div>`;
-            App.ui.openModal('Anotar Provento', body, `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button><button class="btn btn-primary" id="btnSaveDiv">Salvar Provento</button>`);
-            document.getElementById('btnSaveDiv').onclick = () => {
+            App.ui.openModal(
+                isEdit ? 'Editar Provento' : 'Anotar Provento',
+                body,
+                `<button class="btn btn-ghost" onclick="App.ui.closeModal()">Cancelar</button><button class="btn btn-primary" id="btnSaveDiv">${isEdit ? 'Salvar Alterações' : 'Salvar Provento'}</button>`
+            );
+            let isSavingDiv = false;
+            const saveDivBtn = document.getElementById('btnSaveDiv');
+            saveDivBtn.onclick = () => {
+                if (isSavingDiv) return;
                 const ticker = sanitizeInput(document.getElementById('divTicker').value).toUpperCase();
                 const value = parseFloat(document.getElementById('divValue').value);
                 const date = document.getElementById('divDate').value;
                 const notes = sanitizeInput(document.getElementById('divNotes').value) || 'Provento';
                 if (!ticker || !value || value <= 0 || !date) { App.ui.toast('Preencha ativo, valor e data.', 'error'); return; }
-                const divId = generateId();
-                App.state.dividends.push({ id: divId, ticker, date, value, notes });
-                const match = App.state.operations.find(o => o.ticker && o.ticker.toUpperCase() === ticker);
-                App.state.operations.push({ id: generateId(), dividendId: divId, ticker, assetType: match ? match.assetType : 'STOCK', operationType: 'DIVIDEND', date, quantity: 0, unitPrice: 0, fees: 0, taxes: 0, notes, value });
-                App.saveData();
-                App.ui.closeModal();
-                SnapshotService.takeSnapshot();
-                App.ui.toast('Provento registrado!', 'success');
-                this.refresh();
+
+                isSavingDiv = true;
+                saveDivBtn.disabled = true;
+                try {
+                    const match = App.state.operations.find(o => o.ticker && o.ticker.toUpperCase() === ticker && o.operationType !== 'DIVIDEND');
+                    if (isEdit) {
+                        const opIdx = editOp.id ? App.state.operations.findIndex(o => o.id === editOp.id) : -1;
+                        const resolvedAssetType = match ? match.assetType : (editOp.assetType || 'STOCK');
+                        if (opIdx !== -1) {
+                            App.state.operations[opIdx] = {
+                                ...App.state.operations[opIdx],
+                                dividendId: editOp.dividendId || App.state.operations[opIdx].dividendId,
+                                ticker, assetType: resolvedAssetType,
+                                date, notes, value
+                            };
+                        } else if (editOp.dividendId) {
+                            App.state.operations.push({
+                                id: generateId(),
+                                dividendId: editOp.dividendId,
+                                ticker,
+                                assetType: resolvedAssetType,
+                                operationType: 'DIVIDEND',
+                                date,
+                                quantity: 0,
+                                unitPrice: 0,
+                                fees: 0,
+                                taxes: 0,
+                                notes,
+                                value
+                            });
+                        }
+                        if (editOp.dividendId) {
+                            const divIdx = App.state.dividends.findIndex(d => d.id === editOp.dividendId);
+                            if (divIdx !== -1) App.state.dividends[divIdx] = { ...App.state.dividends[divIdx], ticker, date, value, notes };
+                        }
+                    } else {
+                        const divId = generateId();
+                        App.state.dividends.push({ id: divId, ticker, date, value, notes });
+                        App.state.operations.push({ id: generateId(), dividendId: divId, ticker, assetType: match ? match.assetType : 'STOCK', operationType: 'DIVIDEND', date, quantity: 0, unitPrice: 0, fees: 0, taxes: 0, notes, value });
+                    }
+                    App.saveData();
+                    App.ui.closeModal();
+                    SnapshotService.takeSnapshot();
+                    App.ui.toast(isEdit ? 'Provento atualizado!' : 'Provento registrado!', 'success');
+                    this.refresh();
+                } finally {
+                    isSavingDiv = false;
+                    if (saveDivBtn) saveDivBtn.disabled = false;
+                }
             };
         },
 
         deleteDividend(id) {
             App.ui.confirm('Excluir este provento?', () => {
+                const div = App.state.dividends.find(d => d.id === id);
                 App.state.dividends = App.state.dividends.filter(d => d.id !== id);
+                const beforeOps = App.state.operations.length;
                 App.state.operations = App.state.operations.filter(o => o.dividendId !== id);
+                if (div && App.state.operations.length === beforeOps) {
+                    const dTk = String(div.ticker || '').trim().toUpperCase();
+                    const dDt = String(div.date || '').trim();
+                    const dVal = Math.round((parseFloat(div.value) || 0) * 100) / 100;
+                    const fallbackIdx = App.state.operations.findIndex(o =>
+                        o.operationType === 'DIVIDEND' &&
+                        String(o.ticker || '').trim().toUpperCase() === dTk &&
+                        String(o.date || '').trim() === dDt &&
+                        Math.round((parseFloat(o.value) || 0) * 100) / 100 === dVal
+                    );
+                    if (fallbackIdx !== -1) App.state.operations.splice(fallbackIdx, 1);
+                }
                 App.saveData();
                 SnapshotService.takeSnapshot();
                 App.ui.toast('Provento excluído.', 'success');
@@ -3439,43 +4309,121 @@ const App = {
                 reader.onload = (ev) => {
                     try {
                         const txt = String(ev.target.result || '').trim();
+                        const normTicker = (t) => String(t || '').trim().toUpperCase();
+                        const normNum = (v, dec = 6) => Number(parseFloat(v) || 0).toFixed(dec);
+                        const getOpSig = (op) => {
+                            const opType = String(op.operationType || 'BUY').toUpperCase();
+                            const dt = String(op.date || '').trim();
+                            const tk = normTicker(op.ticker);
+                            if (opType === 'DIVIDEND') {
+                                const val = op.value !== undefined && op.value !== null ? op.value : ((parseFloat(op.quantity) || 0) * (parseFloat(op.unitPrice) || 0));
+                                return `${dt}|${tk}|DIVIDEND|${normNum(val, 2)}`;
+                            }
+                            return `${dt}|${tk}|${opType}|${normNum(op.quantity, 6)}|${normNum(op.unitPrice, 6)}`;
+                        };
+                        const getDivSig = (dv) => `${String(dv.date || '').trim()}|${normTicker(dv.ticker)}|DIVIDEND|${normNum(dv.value, 2)}`;
+
+                        const existingOpSigs = new Set(App.state.operations.map(getOpSig));
+                        const existingDivSigs = new Set(App.state.dividends.map(getDivSig));
+
                         if (file.name.endsWith('.json') || txt.startsWith('{')) {
                             const parsed = JSON.parse(txt);
-                            if (Array.isArray(parsed.operations)) {
-                                parsed.operations.forEach(op => {
-                                    if (op.ticker && op.date) App.state.operations.push({ ...op, id: generateId() });
-                                });
-                            }
+                            let importedCount = 0;
+                            let skippedCount = 0;
+                            const divIdMap = new Map();
+
                             if (Array.isArray(parsed.dividends)) {
                                 parsed.dividends.forEach(dv => {
-                                    if (dv.ticker && dv.date && dv.value) App.state.dividends.push({ ...dv, id: generateId() });
+                                    if (!dv || !dv.ticker || !dv.date) return;
+                                    const val = parseFloat(dv.value) || 0;
+                                    if (val <= 0) return;
+                                    const sig = getDivSig(dv);
+                                    if (existingDivSigs.has(sig)) {
+                                        const existingDiv = App.state.dividends.find(d => getDivSig(d) === sig);
+                                        if (dv.id && existingDiv) divIdMap.set(dv.id, existingDiv.id);
+                                        skippedCount++;
+                                        return;
+                                    }
+                                    const newDivId = generateId();
+                                    if (dv.id) divIdMap.set(dv.id, newDivId);
+                                    App.state.dividends.push({ ...dv, id: newDivId, ticker: normTicker(dv.ticker), value: val });
+                                    existingDivSigs.add(sig);
+                                    importedCount++;
                                 });
                             }
+
+                            if (Array.isArray(parsed.operations)) {
+                                parsed.operations.forEach(op => {
+                                    if (!op || !op.ticker || !op.date) return;
+                                    const sig = getOpSig(op);
+                                    if (existingOpSigs.has(sig)) {
+                                        skippedCount++;
+                                        return;
+                                    }
+                                    const remappedOp = { ...op, id: generateId(), ticker: normTicker(op.ticker) };
+                                    if (remappedOp.operationType === 'DIVIDEND' && remappedOp.dividendId && divIdMap.has(remappedOp.dividendId)) {
+                                        remappedOp.dividendId = divIdMap.get(remappedOp.dividendId);
+                                    }
+                                    App.state.operations.push(remappedOp);
+                                    existingOpSigs.add(sig);
+                                    importedCount++;
+                                });
+                            }
+
                             if (parsed.assetScores && typeof parsed.assetScores === 'object') {
                                 App.state.assetScores = { ...App.state.assetScores, ...parsed.assetScores };
                             }
                             App.saveData();
                             SnapshotService.takeSnapshot();
-                            App.ui.toast('Carteira JSON importada!', 'success');
+                            const dupMsg = skippedCount > 0 ? ` (${skippedCount} duplicado${skippedCount !== 1 ? 's' : ''} ignorado${skippedCount !== 1 ? 's' : ''})` : '';
+                            App.ui.toast(`JSON importado: ${importedCount} registro${importedCount !== 1 ? 's' : ''} adicionado${importedCount !== 1 ? 's' : ''}${dupMsg}.`, 'success');
                             App.refreshAll();
                             return;
                         }
+
                         const lines = txt.split(/\r?\n/).filter(Boolean);
                         let count = 0;
+                        let skipped = 0;
                         lines.forEach((line, idx) => {
                             if (idx === 0 && /data|ticker|ativo/i.test(line)) return;
                             const parts = line.split(/[;,]/).map(s => s.trim().replace(/^"|"$/g, ''));
                             if (parts.length < 2) return;
-                            const date = parts[0], ticker = (parts[1] || '').toUpperCase();
+                            const date = parts[0], ticker = normTicker(parts[1]);
                             const assetType = ASSET_TYPES.includes((parts[2] || '').toUpperCase()) ? parts[2].toUpperCase() : 'STOCK';
                             const operationType = ['BUY', 'SELL', 'DIVIDEND', 'BONUS', 'SPLIT', 'REVERSE_SPLIT'].includes((parts[3] || '').toUpperCase()) ? parts[3].toUpperCase() : 'BUY';
                             const quantity = parseFloat(parts[4]) || 0, unitPrice = parseFloat(parts[5]) || 0;
                             if (!ticker || !date) return;
-                            App.state.operations.push({ id: generateId(), ticker, assetType, operationType, date, quantity, unitPrice, fees: 0, taxes: 0, notes: parts[8] || 'Importado' });
+
+                            if (operationType === 'DIVIDEND') {
+                                const value = parseFloat(parts[7]) || parseFloat(parts[5]) || 0;
+                                if (value <= 0) return;
+                                const sig = `${date}|${ticker}|DIVIDEND|${normNum(value, 2)}`;
+                                if (existingOpSigs.has(sig) || existingDivSigs.has(sig)) {
+                                    skipped++;
+                                    return;
+                                }
+                                const divId = generateId();
+                                App.state.dividends.push({ id: divId, ticker, date, value, type: parts[8] || 'Provento' });
+                                App.state.operations.push({ id: generateId(), ticker, assetType, operationType: 'DIVIDEND', date, quantity: 0, unitPrice: 0, value, fees: 0, taxes: 0, notes: parts[8] || 'Importado', dividendId: divId });
+                                existingOpSigs.add(sig);
+                                existingDivSigs.add(sig);
+                                count++;
+                                return;
+                            }
+
+                            const newOp = { id: generateId(), ticker, assetType, operationType, date, quantity, unitPrice, fees: 0, taxes: 0, notes: parts[8] || 'Importado' };
+                            const sig = getOpSig(newOp);
+                            if (existingOpSigs.has(sig)) {
+                                skipped++;
+                                return;
+                            }
+                            App.state.operations.push(newOp);
+                            existingOpSigs.add(sig);
                             count++;
                         });
                         App.saveData(); SnapshotService.takeSnapshot();
-                        App.ui.toast(`${count} lançamento${count !== 1 ? 's' : ''} importado${count !== 1 ? 's' : ''}!`, 'success');
+                        const dupMsg = skipped > 0 ? ` (${skipped} duplicado${skipped !== 1 ? 's' : ''} ignorado${skipped !== 1 ? 's' : ''})` : '';
+                        App.ui.toast(`${count} lançamento${count !== 1 ? 's' : ''} importado${count !== 1 ? 's' : ''}${dupMsg}!`, 'success');
                         App.refreshAll();
                     } catch (err) { App.ui.toast('Erro ao importar arquivo.', 'error'); }
                 };
@@ -3517,7 +4465,7 @@ const App = {
                 const v = parseFloat(document.getElementById('depVal').value);
                 if (!v || v <= 0) { App.ui.toast('Informe um valor válido.', 'error'); return; }
                 g.valorAtual = (g.valorAtual || 0) + v;
-                App.saveData(); App.ui.closeModal(); App.ui.toast(`${formatCurrencyPlain(v)} guardado!`, 'success'); this.refresh();
+                App.saveData(); App.ui.closeModal(); App.ui.toast(`${formatCurrencyPlain(v, true)} guardado!`, 'success'); this.refresh();
             };
         },
         delete(id) { App.ui.confirm('Excluir esta meta?', () => { App.state.goals = App.state.goals.filter(g => g.id !== id); App.saveData(); this.refresh(); }); },
@@ -3600,7 +4548,7 @@ const App = {
                     <select class="form-select" id="payInvAccount">
                         ${selectableAccounts.map(acc => {
                             const bal = AccountService.getAccountBalance(acc);
-                            return `<option value="${escapeAttr(acc)}">${sanitizeInput(acc)} (Saldo: ${formatCurrencyPlain(bal)})</option>`;
+                            return `<option value="${escapeAttr(acc)}">${sanitizeInput(acc)} (Saldo: ${formatCurrencyPlain(bal, true)})</option>`;
                         }).join('')}
                     </select>
                     <small class="form-hint">O valor será abatido do saldo da conta escolhida e reduzirá a fatura em aberto sem duplicar gastos.</small>
@@ -3643,7 +4591,7 @@ const App = {
 
                 App.saveData();
                 App.ui.closeModal();
-                App.ui.toast(`Fatura de ${card.nome} (${formatCurrencyPlain(amount)}) paga via ${sourceAccount}!`, 'success');
+                App.ui.toast(`Fatura de ${card.nome} (${formatCurrencyPlain(amount, true)}) paga via ${sourceAccount}!`, 'success');
                 this.refresh();
             };
         },
@@ -3685,7 +4633,10 @@ const App = {
        RELATÓRIOS
        ============================================================ */
     reports: {
-        refresh() {},
+        refresh() {
+            const out = document.getElementById('reportOutput');
+            if (out && out.style.display !== 'none') this.generateMonthlyReport();
+        },
         exportCSV() {
             const h = ['Data', 'Tipo', 'Categoria', 'Descricao', 'Conta', 'Conta_Destino', 'Valor'];
             const rows = App.state.transactions.map(t => [t.data, t.tipo, `"${(t.categoria || '').replace(/"/g, '""')}"`, `"${(t.descricao || '').replace(/"/g, '""')}"`, `"${(t.conta || '').replace(/"/g, '""')}"`, `"${(t.contaDestino || '').replace(/"/g, '""')}"`, t.valor].join(','));
@@ -3707,7 +4658,7 @@ const App = {
             const freeCash = AccountService.getTotalCashBalance();
             const openInvoices = getTotalOpenInvoices();
             const now = new Date();
-            const txt = `RESUMO FINANCEIRO - ${getMonthName(now.getMonth()).toUpperCase()}/${now.getFullYear()}\n==========================================\nReceitas no mês:      ${formatCurrencyPlain(e)}\nDespesas no mês:      ${formatCurrencyPlain(s)}\nSaldo líquido do mês: ${formatCurrencyPlain(e - s)}\nSaldo livre em contas:${formatCurrencyPlain(freeCash)}\nFaturas em aberto:    ${formatCurrencyPlain(openInvoices)}\nCarteira investida:   ${formatCurrencyPlain(ag.totalMarket)} (${ag.totalReturn >= 0 ? '+' : ''}${formatPercent(ag.totalReturn)})\nProventos acumulados: ${formatCurrencyPlain(ag.totalDividends)}\nPatrimônio estimado:  ${formatCurrencyPlain(App.metrics.patrimonioTotal())}`;
+            const txt = `RESUMO FINANCEIRO - ${getMonthName(now.getMonth()).toUpperCase()}/${now.getFullYear()}\n==========================================\nReceitas no mês:      ${formatCurrencyPlain(e, true)}\nDespesas no mês:      ${formatCurrencyPlain(s, true)}\nSaldo líquido do mês: ${formatCurrencyPlain(e - s, true)}\nSaldo livre em contas:${formatCurrencyPlain(freeCash, true)}\nFaturas em aberto:    ${formatCurrencyPlain(openInvoices, true)}\nCarteira investida:   ${formatCurrencyPlain(ag.totalMarket, true)} (${ag.totalReturn >= 0 ? '+' : ''}${formatPercent(ag.totalReturn)})\nProventos acumulados: ${formatCurrencyPlain(ag.totalDividends, true)}\nPatrimônio estimado:  ${formatCurrencyPlain(App.metrics.patrimonioTotal(), true)}`;
             document.getElementById('reportContent').textContent = txt;
             document.getElementById('reportOutput').style.display = 'block';
         }
@@ -3813,6 +4764,42 @@ const App = {
                 </span>`).join('');
         },
 
+        renderQuickEntrySettings() {
+            const qes = App.state.quickEntrySettings || {};
+            const accounts = AccountService.getAccounts();
+            const cards = App.state.cards || [];
+            const expSel = document.getElementById('defaultExpenseAccount');
+            const incSel = document.getElementById('defaultIncomeAccount');
+            const autoChk = document.getElementById('autoSuggestCategory');
+
+            if (expSel) {
+                const accOpts = accounts.map(a => `<option value="acc:${escapeAttr(a)}" ${qes.defaultExpenseAccount === `acc:${a}` ? 'selected' : ''}>${sanitizeInput(a)}</option>`).join('');
+                const cardOpts = cards.map(c => `<option value="card:${c.id}" ${qes.defaultExpenseAccount === `card:${c.id}` ? 'selected' : ''}>💳 ${sanitizeInput(c.nome)}</option>`).join('');
+                expSel.innerHTML = `<option value="" ${!qes.defaultExpenseAccount ? 'selected' : ''}>Automático (primeira conta)</option>` +
+                    (cardOpts ? `<optgroup label="Cartões de Crédito">${cardOpts}</optgroup>` : '') +
+                    `<optgroup label="Contas">${accOpts}</optgroup>`;
+            }
+            if (incSel) {
+                const accOpts = accounts.map(a => `<option value="acc:${escapeAttr(a)}" ${qes.defaultIncomeAccount === `acc:${a}` ? 'selected' : ''}>${sanitizeInput(a)}</option>`).join('');
+                incSel.innerHTML = `<option value="" ${!qes.defaultIncomeAccount ? 'selected' : ''}>Automático (primeira conta)</option>` +
+                    `<optgroup label="Contas">${accOpts}</optgroup>`;
+            }
+            if (autoChk) autoChk.checked = qes.autoSuggestCategory !== false;
+        },
+
+        saveQuickEntrySettings() {
+            App.state.quickEntrySettings = {
+                defaultExpenseAccount: document.getElementById('defaultExpenseAccount')?.value || '',
+                defaultIncomeAccount: document.getElementById('defaultIncomeAccount')?.value || '',
+                autoSuggestCategory: document.getElementById('autoSuggestCategory')?.checked !== false
+            };
+            App.saveData();
+            if (App.transactions && typeof App.transactions.initQuickBar === 'function') {
+                App.transactions.initQuickBar();
+            }
+            App.ui.toast('Preferências de Entrada Rápida salvas!', 'success');
+        },
+
         refresh() {
             const ms = App.state.marketSettings || {};
             if (document.getElementById('marketProvider')) document.getElementById('marketProvider').value = 'brapi';
@@ -3822,6 +4809,7 @@ const App = {
             if (document.getElementById('marketCacheTTL')) document.getElementById('marketCacheTTL').value = ms.cacheTTL || 5;
             const bInfo = document.getElementById('lastBackupInfo');
             if (bInfo) bInfo.textContent = App.state.lastBackupDate ? `Último backup: ${new Date(App.state.lastBackupDate).toLocaleString('pt-BR')}` : 'Nenhum backup realizado ainda.';
+            this.renderQuickEntrySettings();
             this.renderAccountsManager();
             this.renderCategoriesManager();
         },
@@ -3834,9 +4822,18 @@ const App = {
                     const d = JSON.parse(ev.target.result);
                     if (!d || typeof d !== 'object') { App.ui.toast('Arquivo inválido.', 'error'); return; }
                     const migrated = migrateState(d);
-                    Object.assign(App.state, migrated);
+                    App.state = {
+                        ...migrated,
+                        currentScreen: 'dashboard',
+                        dashboardCustomStart: '',
+                        dashboardCustomEnd: ''
+                    };
+                    MarketService._cache = App.state.marketCache || {};
+                    IndexerService._cache = App.state.indexerCache || {};
+                    BenchmarkService._cache = App.state.benchmarkCache || {};
                     App.saveData();
                     MarketService.init(App.state.marketSettings);
+                    IndexerService.init();
                     App.applyTheme();
                     App.applyPrivacy();
                     App.ui.toast('Backup restaurado com sucesso!', 'success');
@@ -3876,8 +4873,9 @@ const App = {
     }
 };
 
+window.App = App;
+
 window.addEventListener('DOMContentLoaded', () => App.init());
-    
 
 window.addEventListener('DOMContentLoaded', () => {
     const syncChartsDetails = () => {
@@ -3897,12 +4895,15 @@ window.addEventListener('DOMContentLoaded', () => {
     }
     const syncViewportHeight = () => {
         const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+        const offsetTop = window.visualViewport ? Math.max(0, Math.round(window.visualViewport.offsetTop)) : 0;
         document.documentElement.style.setProperty('--app-vh', `${Math.round(h)}px`);
+        document.documentElement.style.setProperty('--app-vt', `${offsetTop}px`);
     };
     syncViewportHeight();
     window.addEventListener('resize', syncViewportHeight);
     if (window.visualViewport) {
         window.visualViewport.addEventListener('resize', syncViewportHeight);
+        window.visualViewport.addEventListener('scroll', syncViewportHeight);
     }
     syncChartsDetails();
     window.addEventListener('resize', syncChartsDetails);

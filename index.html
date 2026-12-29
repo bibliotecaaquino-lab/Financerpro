@@ -3,18 +3,21 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>FinancePro Versão 5.2.2 · Gestão Financeira &amp; Investimentos</title>
+    <title>FinancePro Versão 5.5 · Gestão Financeira &amp; Investimentos</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-    <meta name="description" content="Sistema completo de organização financeira pessoal e carteira de investimentos no estilo Investidor 10">
+    <meta name="description" content="Sistema completo de organização financeira pessoal e carteira de investimentos">
     <meta name="theme-color" content="#6c5ce7">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="FinancePro">
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+    <link rel="manifest" href="manifest.json">
 
     <link rel="stylesheet" href="style.css">
 </head>
@@ -26,9 +29,9 @@
 
     <aside class="sidebar" id="sidebar" role="navigation" aria-label="Navegação principal">
         <div class="sidebar-header">
-            <div class="sidebar-logo"><i class="fas fa-chart-pie"></i></div>
+            <div class="sidebar-logo"><img src="icon-192.png" alt="FinancePro" class="sidebar-logo-img"></div>
             <span class="sidebar-title">FinancePro</span>
-            <span class="sidebar-badge">v5.2.2</span>
+            <span class="sidebar-badge">v5.5</span>
             <button class="sidebar-toggle" id="sidebarToggle" aria-label="Recolher menu" title="Recolher menu">
                 <i class="fas fa-chevron-left"></i>
             </button>
@@ -301,11 +304,11 @@
                     </div>
                     <div class="quick-field quick-field-desc">
                         <label class="quick-label" for="quickDescricao">Descrição</label>
-                        <input type="text" class="form-input" id="quickDescricao" placeholder="Ex: Mercado, Uber, Salário..." autocomplete="off">
+                        <input type="text" class="form-input" id="quickDescricao" placeholder="Ex: Mercado, Uber, Salário..." autocomplete="off" oninput="App.transactions.onQuickDescriptionInput(this.value)">
                     </div>
                     <div class="quick-field" id="quickCategoriaField">
-                        <label class="quick-label" for="quickCategoria">Categoria</label>
-                        <select class="form-select" id="quickCategoria"></select>
+                        <label class="quick-label" for="quickCategoria">Categoria <span class="auto-cat-badge" id="quickAutoCatHint" style="display:none;"></span></label>
+                        <select class="form-select" id="quickCategoria" onchange="App.transactions.onQuickCategoryManualChange()"></select>
                     </div>
                     <div class="quick-field">
                         <label class="quick-label" id="quickContaLabel" for="quickConta">Conta / Cartão</label>
@@ -443,7 +446,6 @@
 
             <div class="tabs-container" role="tablist" aria-label="Abas de investimentos">
                 <button class="portfolio-tab-btn active" data-tab="carteira"><i class="fas fa-briefcase"></i> Minha Carteira</button>
-                <button class="portfolio-tab-btn" data-tab="aporte"><i class="fas fa-scale-balanced"></i> Aporte Inteligente</button>
                 <button class="portfolio-tab-btn" data-tab="proventos"><i class="fas fa-money-bill-wave"></i> Proventos &amp; Meta</button>
                 <button class="portfolio-tab-btn" data-tab="historico"><i class="fas fa-chart-line"></i> Evolução</button>
                 <button class="portfolio-tab-btn" data-tab="operacoes"><i class="fas fa-exchange-alt"></i> Lançamentos</button>
@@ -486,44 +488,7 @@
                 </div>
             </div>
 
-            <!-- ABA 2: APORTE INTELIGENTE (REBALANCEAMENTO POR NOTA 0-10) -->
-            <div class="portfolio-tab-content" data-tab="aporte" style="display:none;">
-                <div class="card mb-4">
-                    <div class="card-header" style="flex-wrap:wrap;gap:12px;">
-                        <div>
-                            <span class="card-title"><i class="fas fa-scale-balanced" style="color:var(--accent);"></i> Aporte Inteligente por Nota de Qualidade (0 a 10)</span>
-                            <p class="card-subtitle">Defina uma nota para cada ativo. O sistema calcula o % ideal e sugere onde aportar para equilibrar a carteira.</p>
-                        </div>
-                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                            <label class="form-label" style="margin:0;">Novo Aporte (R$):</label>
-                            <input type="number" step="50" min="0" class="form-input" id="smartContributionAmount" value="1500" style="width:140px;font-family:var(--font-mono);font-weight:700;" oninput="App.portfolio.renderSmartContribution()">
-                            <button class="btn btn-success btn-sm" onclick="App.portfolio.applySmartContribution()">
-                                <i class="fas fa-check-double"></i> Aplicar Aporte na Carteira
-                            </button>
-                        </div>
-                    </div>
-                    <div id="smartContributionSummary" class="mb-3"></div>
-                    <div class="table-container">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Ativo</th>
-                                    <th>Nota (0-10)</th>
-                                    <th>% Ideal</th>
-                                    <th>% Atual</th>
-                                    <th>Atual vs. Ideal</th>
-                                    <th>Diferença</th>
-                                    <th class="text-right">Sugestão de Aporte</th>
-                                </tr>
-                            </thead>
-                            <tbody id="smartContributionBody"></tbody>
-                        </table>
-                    </div>
-                    <div id="smartContributionMobileList" class="mobile-card-list"></div>
-                </div>
-            </div>
-
-            <!-- ABA 3: PROVENTOS & META DE RENDA PASSIVA -->
+            <!-- ABA 2: PROVENTOS & META DE RENDA PASSIVA -->
             <div class="portfolio-tab-content" data-tab="proventos" style="display:none;">
                 <div class="grid-2col mb-4">
                     <div class="card">
@@ -565,16 +530,59 @@
                             <tbody id="dividendsTableBody"></tbody>
                         </table>
                     </div>
+                    <div id="dividendsMobileCards" class="mobile-card-list"></div>
                 </div>
             </div>
 
-            <!-- ABA 6: EVOLUÇÃO -->
+            <!-- ABA 3: EVOLUÇÃO -->
             <div class="portfolio-tab-content" data-tab="historico" style="display:none;">
-                <div class="grid-2col mb-4">
-                    <div class="card">
-                        <div class="card-header"><span class="card-title">Evolução do Patrimônio Investido</span></div>
-                        <div class="chart-container chart-sm"><canvas id="chartHistory"></canvas></div>
+                <div class="card mb-4">
+                    <div class="card-header" style="flex-wrap:wrap;gap:10px;">
+                        <div>
+                            <span class="card-title"><i class="fas fa-chart-line" style="color:var(--accent);"></i> Evolução do Patrimônio &amp; Benchmarks</span>
+                            <p class="card-subtitle" id="benchmarkStatus">Compare sua carteira com Selic, Inflação (IPCA) e Ibovespa</p>
+                        </div>
+                        <div class="benchmark-header-actions">
+                            <div class="segmented-toggle" id="benchmarkModeToggle">
+                                <button type="button" class="seg-btn active" data-mode="pct" onclick="App.portfolio.setBenchmarkMode('pct')">Rentabilidade (%)</button>
+                                <button type="button" class="seg-btn" data-mode="brl" onclick="App.portfolio.setBenchmarkMode('brl')">Patrimônio (R$)</button>
+                            </div>
+                            <button type="button" class="btn btn-ghost btn-sm" id="btnRefreshBenchmarks" onclick="App.portfolio.refreshBenchmarks()" title="Atualizar IPCA, Selic e Ibovespa">
+                                <i class="fas fa-sync"></i> Atualizar
+                            </button>
+                        </div>
                     </div>
+
+                    <div class="benchmark-controls">
+                        <div class="benchmark-period-pills" id="benchmarkPeriodPills">
+                            <button type="button" class="chip-btn" data-period="3M" onclick="App.portfolio.setBenchmarkPeriod('3M')">3M</button>
+                            <button type="button" class="chip-btn" data-period="6M" onclick="App.portfolio.setBenchmarkPeriod('6M')">6M</button>
+                            <button type="button" class="chip-btn active" data-period="1A" onclick="App.portfolio.setBenchmarkPeriod('1A')">1A</button>
+                            <button type="button" class="chip-btn" data-period="YTD" onclick="App.portfolio.setBenchmarkPeriod('YTD')">Ano</button>
+                            <button type="button" class="chip-btn" data-period="ALL" onclick="App.portfolio.setBenchmarkPeriod('ALL')">Tudo</button>
+                        </div>
+                        <div class="benchmark-series-toggles" id="benchmarkSeriesToggles">
+                            <button type="button" class="bench-toggle active" data-series="portfolio" onclick="App.portfolio.toggleBenchmarkSeries('portfolio')">
+                                <span class="bench-dot" style="background:#6c5ce7;"></span> Minha Carteira
+                            </button>
+                            <button type="button" class="bench-toggle active" data-series="selic" onclick="App.portfolio.toggleBenchmarkSeries('selic')">
+                                <span class="bench-dot" style="background:#00b894;"></span> Selic
+                            </button>
+                            <button type="button" class="bench-toggle active" data-series="ipca" onclick="App.portfolio.toggleBenchmarkSeries('ipca')">
+                                <span class="bench-dot" style="background:#e17055;"></span> IPCA
+                            </button>
+                            <button type="button" class="bench-toggle active" data-series="ibov" onclick="App.portfolio.toggleBenchmarkSeries('ibov')">
+                                <span class="bench-dot" style="background:#0984e3;"></span> Ibovespa
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="benchmark-summary-grid" id="benchmarkSummaryCards"></div>
+
+                    <div class="chart-container chart-bench"><canvas id="chartHistory"></canvas></div>
+                </div>
+
+                <div class="grid-2col mb-4">
                     <div class="card">
                         <div class="card-header"><span class="card-title">Rentabilidade por Período</span></div>
                         <div class="grid-2col">
@@ -588,14 +596,14 @@
                             </div>
                         </div>
                     </div>
-                </div>
-                <div class="card">
-                    <div class="card-header"><span class="card-title">Registros Diários</span></div>
-                    <div id="snapshotList" style="max-height:190px;overflow-y:auto;"></div>
+                    <div class="card">
+                        <div class="card-header"><span class="card-title">Registros Diários</span></div>
+                        <div id="snapshotList" style="max-height:220px;overflow-y:auto;"></div>
+                    </div>
                 </div>
             </div>
 
-            <!-- ABA 7: LANÇAMENTOS -->
+            <!-- ABA 4: LANÇAMENTOS -->
             <div class="portfolio-tab-content" data-tab="operacoes" style="display:none;">
                 <div class="card">
                     <div class="card-header">
@@ -719,6 +727,30 @@
                     </button>
                     <button class="btn btn-secondary w-full" onclick="App.togglePrivacy()">
                         <i class="fas fa-eye-slash"></i> Alternar Modo Privacidade
+                    </button>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <span class="card-title"><i class="fas fa-bolt" style="color:var(--accent);"></i> Entrada Rápida &amp; Padrões</span>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="defaultExpenseAccount">Meio padrão para Gastos (Saídas)</label>
+                        <select class="form-select" id="defaultExpenseAccount"></select>
+                        <small class="form-hint">Já vem selecionado ao lançar um gasto (você ainda pode trocar na hora).</small>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="defaultIncomeAccount">Meio padrão para Receitas (Entradas)</label>
+                        <select class="form-select" id="defaultIncomeAccount"></select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                            <input type="checkbox" id="autoSuggestCategory" checked>
+                            <span>Sugerir categoria automaticamente pelo título/descrição</span>
+                        </label>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="App.settings.saveQuickEntrySettings()">
+                        <i class="fas fa-check"></i> Salvar Preferências
                     </button>
                 </div>
 
